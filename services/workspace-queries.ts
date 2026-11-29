@@ -5,13 +5,15 @@ interface ApprovedUser extends RowDataPacket {
     email: string;
     role: "admin" | "operator";
     is_active: number;
+    accountReady: number;
 }
 
 export async function getApprovedUsers() {
     const [users] = await db.execute<ApprovedUser[]>(
-        `SELECT email, role, is_active
-         FROM allowed_emails
-         ORDER BY FIELD(role, 'admin', 'operator'), email`,
+        `SELECT a.email, a.role, a.is_active, COALESCE(u.emailVerified, 0) AS accountReady
+         FROM allowed_emails a
+         LEFT JOIN \`user\` u ON u.email = a.email
+         ORDER BY FIELD(a.role, 'admin', 'operator'), a.email`,
     );
     return users;
 }

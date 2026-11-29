@@ -2,6 +2,7 @@ import type { OperatorAccess } from "../lib/permissions";
 import { RequestError } from "../lib/request-error";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "../lib/db";
+import { inviteApprovedUser } from "./invitations";
 
 interface ApprovedUser extends RowDataPacket {
     email: string;
@@ -56,6 +57,11 @@ export async function addApprovedUser(formData: { get(key: string): unknown }) {
 
         throw error;
     }
+    return inviteApprovedUser(email);
+}
+
+export async function resendInvitation(formData: { get(key: string): unknown }) {
+    return inviteApprovedUser(readEmail(formData));
 }
 
 export async function manageApprovedUser(formData: { get(key: string): unknown }, access: OperatorAccess) {

@@ -14,7 +14,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Tasks, checklists, statuses, and notes | `GET /api/workspace/tasks`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes}` | Operator or admin |
 | History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
 | Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/delivery`, `POST /api/workspace/reports/send` | Operator or admin |
-| Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/access` | Admin |
+| Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
 | Task templates | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name}` | Admin |
 | Report recipients | `GET` and `POST /api/workspace/settings/email` | Admin |
 
@@ -42,13 +42,20 @@ Use `npm start` to run the service without watch mode and `npm run typecheck` to
 
 ## MySQL setup and upgrade
 
-For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), and [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. The administrator then registers and verifies their work email through the app.
+For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), and [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
+
+```powershell
+npm run invite:user -- admin@example.com
+```
+
+The command only sends to actively approved addresses that need to set a password.
 
 For an existing installation with the workspace tables, apply **only** `002-auth-rate-limit.sql` before starting the new backend. Apply it with a schema administrator or migration account. It adds a table for Better Auth's per-client rate limits, shared across backend instances. If the runtime account has table-level permissions, grant it SELECT, INSERT, UPDATE, and DELETE on `auth_rate_limit`. Existing tables and records stay in place. New connections set their SQL session time zone to UTC. Dhaka time is applied when formatting output.
 
 ## Auth and network configuration
 
-- Use SMTP credentials on Express for verification links, password reset links, and report email. Users can request a reset to recover an account registered with their approved email. Keep manual database verification out of the account recovery process. For accounts verified manually before this release, confirm ownership and have the mailbox owner reset the password if there is any doubt.
+- Use SMTP credentials on Express for set-password invitations, password recovery, and report email. An approval in **Users** sends a password link. An administrator can resend it for active accounts that have yet to set a password. The first administrator can use the bootstrap command above. Accounts left unverified by the old sign-up flow can request a new password link from the sign-in page once their email has an active approval. Setting the password from the link confirms ownership and revokes earlier sessions. Review accounts manually verified before this release and ask mailbox owners to reset uncertain credentials.
+- Password links have a 15-minute cooldown per approved address and a shared allowance of 100 sends per 24-hour window. Sign-in has its existing per-IP limit plus 10 attempts per approved address per 15-minute window. These limits use the existing `auth_rate_limit` table.
 - For a public frontend, set `NODE_ENV=production` on the backend and use a shared random `AUTH_PROXY_SECRET` of at least 32 bytes on both servers. Next.js forwards the address supplied by the trusted ingress. Express accepts the forwarded address only with the shared secret. Follow the frontend README to configure the ingress header.
 - Keep Express reachable only from Next.js and authorized internal services. For containers, binding to `0.0.0.0` is for private networking. Avoid publishing the Express port to the internet. Use TLS when traffic crosses an untrusted network.
 - For loopback development with a local `BETTER_AUTH_URL`, the two services can run without the proxy secret. Local browser auth attempts share one rate-limit bucket. Rate limits remain enabled in development.
@@ -63,7 +70,7 @@ npm run jobs:reports
 npm run jobs:reports -- --send
 ```
 
-The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker share a delivery lock. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
+The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker take a lock for the individual shift. Stop the old backend and report worker before switching to this locking scheme. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
 
 `npm run test:email` sends the existing dummy report to `REPORT_TEST_TO`.
 

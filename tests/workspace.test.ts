@@ -5,7 +5,7 @@ import { test } from "node:test";
 import mysql from "mysql2/promise";
 import nodemailer from "nodemailer";
 
-test("verified sessions, rate limits, workspace writes and report delivery", {
+test("invitation-only access, account throttling, workspace writes and report delivery", {
     skip: !process.env.TEST_DATABASE_URL && "Provide a disposable empty MySQL database",
     timeout: 30000,
 }, async (t) => {
@@ -59,7 +59,7 @@ test("verified sessions, rate limits, workspace writes and report delivery", {
     }
 
     assert.equal((await request("/api/auth/ok", { proxy: false })).status, 403);
-    const password = "dummy-password-for-testing";
+    const password = "initial-test-password";
     for (let attempt = 0; attempt < 3; attempt++) {
         assert.equal((await request("/api/auth/sign-in/email", {
             body: { email: "missing@example.test", password },
@@ -69,45 +69,73 @@ test("verified sessions, rate limits, workspace writes and report delivery", {
         body: { email: "missing@example.test", password },
     })).status, 429);
 
-    async function register(email: string, ip: string) {
-        const body = { email, name: "Mutable display name", password };
-        assert.equal((await request("/api/auth/sign-up/email", { body, ip })).status, 200);
-        assert.equal((await request("/api/auth/sign-in/email", { body, ip })).status, 403);
-        const verification = delivered.find(mail => mail.to.includes(email))?.text.match(/https?:\/\/[^\s]+/)?.[0];
-        assert.ok(verification);
-        const link = new URL(verification);
-        let currentPassword = password;
-        if (email === "officer@example.test") {
-            assert.equal((await request("/api/auth/request-password-reset", {
-                body: { email, redirectTo: "/reset-password" }, ip,
-            })).status, 200);
-            const resetMail = delivered.find(mail => mail.to.includes(email) && mail.text.includes("requested an EOD password reset"));
-            const resetUrl = resetMail?.text.match(/https?:\/\/[^\s]+/)?.[0];
-            assert.ok(resetUrl);
-            const reset = new URL(resetUrl);
-            const callback = await request(reset.pathname + reset.search, { ip });
-            assert.equal(callback.status, 302);
-            const token = new URL(callback.headers.get("location")!, origin).searchParams.get("token");
-            assert.ok(token);
-            currentPassword = "replacement-dummy-password";
-            assert.equal((await request("/api/auth/reset-password", {
-                body: { token, newPassword: currentPassword }, ip,
-            })).status, 200);
-        }
-        assert.equal(link.origin, origin);
-        assert.equal((await request(link.pathname + link.search, { ip })).status, 302);
-        if (currentPassword !== password) {
-            assert.equal((await request("/api/auth/sign-in/email", { body, ip })).status, 401);
-        }
-        const signedIn = await request("/api/auth/sign-in/email", { body: { ...body, password: currentPassword }, ip });
-        assert.equal(signedIn.status, 200);
-        const cookie = signedIn.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    const { auth } = await import("../lib/auth");
+    const { inviteApprovedUser } = await import("../services/invitations");
+    const { internalAdapter, password: credential } = await auth.$context;
+    const oldAccount = await internalAdapter.createUser({
+        email: "officer@example.test", name: "Legacy account", emailVerified: false,
+    }, { method: "email-password" });
+    await internalAdapter.createAccount({
+        userId: oldAccount.id, providerId: "credential", accountId: oldAccount.id,
+        password: await credential.hash(password),
+    });
+
+    const officerEmail = "officer@example.test";
+    const adminEmail = "admin@example.test";
+    const officerIp = "192.0.2.11";
+    const adminIp = "192.0.2.12";
+    const newPassword = "replacement-test-password";
+    const resetRequest = (email: string, ip: string) => request("/api/auth/request-password-reset", { body: { email }, ip });
+    const signIn = (email: string, password: string, ip: string) => request("/api/auth/sign-in/email", { body: { email, password }, ip });
+    const api = (path: string, cookie: string, body?: object) => request("/api/workspace" + path, { cookie, body });
+
+    const signUp = await request("/api/auth/sign-up/email", {
+        body: { email: adminEmail, name: "Test", password }, ip: adminIp,
+    });
+    assert.equal(signUp.status, 404);
+    assert.equal((await request("/api/auth/verify-email?token=old-token", { ip: officerIp })).status, 404);
+    assert.equal((await request("/api/auth/send-verification-email", { body: { email: officerEmail }, ip: officerIp })).status, 404);
+    assert.equal((await signIn(officerEmail, password, officerIp)).status, 403);
+    assert.equal(delivered.length, 0, "Blocked sign-ins and legacy verification routes must not send email");
+
+    async function pickUpPasswordLink(email: string, ip: string) {
+        const link = delivered.filter(mail => mail.to.includes(email)).at(-1)?.text.match(/https?:\/\/[^\s]+/)?.[0];
+        assert.ok(link);
+        const url = new URL(link);
+        assert.equal(url.origin, origin);
+        const callback = await request(url.pathname + url.search, { ip });
+        assert.equal(callback.status, 302);
+        const token = new URL(callback.headers.get("location")!, origin).searchParams.get("token");
+        assert.ok(token);
+        assert.equal((await request("/api/auth/reset-password", { body: { token, newPassword }, ip })).status, 200);
+        assert.equal((await request("/api/auth/reset-password", { body: { token, newPassword }, ip })).status, 400);
+        const response = await signIn(email, newPassword, ip);
+        assert.equal(response.status, 200);
+        const cookie = response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
         assert.ok(cookie.includes("session_token"));
         return cookie;
     }
-    const officer = await register("officer@example.test", "192.0.2.11");
-    const admin = await register("admin@example.test", "192.0.2.12");
-    const api = (path: string, cookie: string, body?: object) => request("/api/workspace" + path, { cookie, body });
+
+    assert.deepEqual(await inviteApprovedUser(adminEmail), { invitation: "sent" });
+    const admin = await pickUpPasswordLink(adminEmail, adminIp);
+    assert.equal((await resetRequest(officerEmail, officerIp)).status, 200);
+    const mailCount = delivered.length;
+    assert.equal((await resetRequest(officerEmail, "192.0.2.99")).status, 200);
+    assert.equal(delivered.length, mailCount, "Password email cooldown applies across client IPs");
+    const officer = await pickUpPasswordLink(officerEmail, officerIp);
+    assert.equal((await signIn(officerEmail, password, officerIp)).status, 401);
+
+    const invitedEmail = "invitee@example.test";
+    assert.equal((await api("/users", officer, { email: invitedEmail, role: "operator" })).status, 403);
+    assert.deepEqual(await (await api("/users", admin, { email: invitedEmail, role: "operator" })).json(), { invitation: "sent" });
+    assert.deepEqual(await (await api("/users/invite", admin, { email: invitedEmail })).json(), { invitation: "throttled" });
+    assert.equal(delivered.filter(mail => mail.to.includes(invitedEmail)).length, 1);
+    const users = await (await api("/users", admin)).json();
+    assert.equal(users.find((user: { email: string }) => user.email === invitedEmail).accountReady, 0);
+    for (let attempt = 0; attempt < 10; attempt++) {
+        assert.equal((await signIn(invitedEmail, password, `192.0.2.${20 + attempt}`)).status, 401);
+    }
+    assert.equal((await signIn(invitedEmail.toUpperCase(), password, "192.0.2.40")).status, 429);
     assert.equal((await api("/settings/email", officer)).status, 403);
     assert.equal((await api("/settings/email", admin, { recipientEmails: "recipient@example.test", automaticReports: "on" })).status, 200);
     assert.equal((await api("/settings/email", admin, { recipientEmails: "reports@example.test" })).status, 200);
@@ -131,13 +159,41 @@ test("verified sessions, rate limits, workspace writes and report delivery", {
     }
 
     const report = { date: "2020-01-01", shift: "night" };
-    await setup.query("SELECT GET_LOCK('eod_task_management.report_delivery', 0)");
+    const { shiftReportLockName } = await import("../lib/shift-report-lock");
+    const shiftLock = shiftReportLockName({ date: report.date, name: "night" });
+    const workerLock = "eod_task_management.report_delivery";
+
+    await setup.query("SELECT GET_LOCK(?, 0)", [shiftLock]);
     try {
         assert.equal((await (await api("/reports/send", officer, report)).json()).status, "busy");
     } finally {
-        await setup.query("SELECT RELEASE_LOCK('eod_task_management.report_delivery')");
+        await setup.query("SELECT RELEASE_LOCK(?)", [shiftLock]);
     }
-    assert.equal((await (await api("/reports/send", officer, report)).json()).status, "sent");
+    await setup.query("SELECT GET_LOCK(?, 0)", [workerLock]);
+    try {
+        assert.equal((await (await api("/reports/send", officer, report)).json()).status, "sent");
+    } finally {
+        await setup.query("SELECT RELEASE_LOCK(?)", [workerLock]);
+    }
     assert.equal((await (await api("/reports/send", officer, report)).json()).status, "already-sent");
     assert.match(delivered.at(-1)?.text ?? "", /Submitted by: officer@example\.test/);
+
+    const scheduled = { date: "2020-01-02", name: "night" } as const;
+    const { queueShiftReport } = await import("../lib/queue-shift-report");
+    const { deliverShiftReports } = await import("../lib/deliver-shift-reports");
+    assert.deepEqual(await queueShiftReport(scheduled, []), { queued: true });
+    assert.deepEqual(await queueShiftReport(scheduled, []), { queued: false });
+    const scheduledLock = shiftReportLockName(scheduled);
+    await setup.query("SELECT GET_LOCK(?, 0)", [scheduledLock]);
+    try {
+        await setup.execute("UPDATE shift_report_deliveries SET delivery_status = 'Sending' WHERE shift_date = ?", [scheduled.date]);
+        await deliverShiftReports();
+        const [[active]] = await setup.query<mysql.RowDataPacket[]>("SELECT delivery_status FROM shift_report_deliveries WHERE shift_date = ?", [scheduled.date]);
+        assert.equal(active.delivery_status, "Sending", "Scheduled recovery must respect the live sender's lock");
+    } finally {
+        await setup.query("SELECT RELEASE_LOCK(?)", [scheduledLock]);
+    }
+    await deliverShiftReports();
+    const [[recovered]] = await setup.query<mysql.RowDataPacket[]>("SELECT delivery_status FROM shift_report_deliveries WHERE shift_date = ?", [scheduled.date]);
+    assert.equal(recovered.delivery_status, "Uncertain");
 });

@@ -13,7 +13,8 @@
     "jobs:handovers": "tsx --env-file-if-exists=.env.local scripts/run-handovers.ts",
     "jobs:reports": "tsx --env-file-if-exists=.env.local scripts/run-reports.ts",
     "test:email": "node --env-file-if-exists=.env.local scripts/test-email.mjs",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "invite:user": "tsx --env-file-if-exists=.env.local scripts/invite-user.ts"
   },
   "dependencies": {
     "better-auth": "1.7.23",

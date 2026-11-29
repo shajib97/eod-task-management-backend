@@ -12,7 +12,7 @@ import { sendSelectedShiftReport } from "./services/reports";
 import { saveEmailReportSettings } from "./services/settings";
 import { addTask, generateShiftChecklist, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
 import { addTaskTemplate, renameTaskTemplate, updateTemplateStatus } from "./services/task-templates";
-import { addApprovedUser, manageApprovedUser } from "./services/users";
+import { addApprovedUser, manageApprovedUser, resendInvitation } from "./services/users";
 import { getApprovedUsers, getHandovers, getRecentTaskActivity, getTaskHistory } from "./services/workspace-queries";
 
 export const workspace = express.Router();
@@ -101,6 +101,7 @@ workspace.post("/tasks/notes", write(updateTaskNotes));
 workspace.post("/reports/send", write(sendSelectedShiftReport));
 workspace.post("/users", write(addApprovedUser, requireAdmin));
 workspace.post("/users/access", write(manageApprovedUser, requireAdmin));
+workspace.post("/users/invite", write(resendInvitation, requireAdmin));
 workspace.post("/templates", write(addTaskTemplate, requireAdmin));
 workspace.post("/templates/status", write(updateTemplateStatus, requireAdmin));
 workspace.post("/templates/name", write(renameTaskTemplate, requireAdmin));

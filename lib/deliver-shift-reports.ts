@@ -1,6 +1,8 @@
-import type { RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { ShiftKey } from "./current-shift";
 import { db } from "./db";
 import { sendEmail } from "./mailer";
+import { withShiftReportLock } from "./shift-report-lock";
 
 interface LockRow extends RowDataPacket {
     acquired: number | null;
@@ -10,145 +12,110 @@ interface SettingsRow extends RowDataPacket {
     enabled: number;
 }
 
-interface DeliveryRow extends RowDataPacket {
+interface Candidate extends RowDataPacket, ShiftKey {
     id: number;
+}
+
+interface DeliveryRow extends RowDataPacket {
+    delivery_status: "Pending" | "Sending" | "Sent" | "Failed" | "Uncertain";
     recipient_emails: string;
     report_subject: string;
     report_body: string;
 }
 
+async function deliverReport(connection: PoolConnection, id: number) {
+    const [[report]] = await connection.execute<DeliveryRow[]>(
+        `SELECT delivery_status, recipient_emails, report_subject, report_body
+         FROM shift_report_deliveries WHERE id = ?`, [id],
+    );
+    if (report?.delivery_status === "Sending") {
+        // The shift lock proves no live sender owns this delivery.
+        await connection.execute(
+            `UPDATE shift_report_deliveries
+             SET delivery_status = 'Uncertain',
+                 last_error = 'Previous sender stopped before recording its result.'
+             WHERE id = ?`, [id],
+        );
+        return;
+    }
+    if (report?.delivery_status !== "Pending") return;
+
+    const [[settings]] = await connection.execute<SettingsRow[]>(
+        "SELECT enabled FROM email_report_settings WHERE id = 1",
+    );
+    if (!settings?.enabled) return;
+
+    if (!process.env.SMTP_USER || !process.env.SMTP_PASSWORD) {
+        throw new Error("Missing SMTP credentials.");
+    }
+
+    const recipients = report.recipient_emails.split(",").map(email => email.trim()).filter(Boolean);
+    await connection.execute(
+        `UPDATE shift_report_deliveries
+         SET delivery_status = 'Sending', attempts = attempts + 1,
+             last_attempt_at = UTC_TIMESTAMP(), last_error = NULL
+         WHERE id = ?`, [id],
+    );
+
+    let result;
+    try {
+        result = await sendEmail({
+            recipients, subject: report.report_subject, body: report.report_body,
+        });
+    } catch {
+        await connection.execute(
+            `UPDATE shift_report_deliveries
+             SET delivery_status = 'Uncertain',
+                 last_error = 'SMTP attempt failed; check delivery before retrying.'
+             WHERE id = ?`, [id],
+        );
+        console.error(`Report ${id}: delivery uncertain; review required.`);
+        return;
+    }
+
+    const fullyAccepted = result.accepted.length === recipients.length && result.rejected.length === 0;
+    await connection.execute(
+        `UPDATE shift_report_deliveries
+         SET delivery_status = ?, sent_at = ?, message_id = ?, last_error = ?
+         WHERE id = ?`,
+        [
+            fullyAccepted ? "Sent" : "Uncertain",
+            fullyAccepted ? new Date() : null,
+            result.messageId,
+            fullyAccepted ? null : "Not all recipients were accepted. Review before retrying.",
+            id,
+        ],
+    );
+    console.log(`Report ${id}: ${fullyAccepted ? "SMTP accepted" : "review required"}.`);
+}
+
 export async function deliverShiftReports() {
     const connection = await db.getConnection();
     let locked = false;
-
     try {
-        const [locks] = await connection.execute<LockRow[]>(
+        const [[lock]] = await connection.execute<LockRow[]>(
             "SELECT GET_LOCK('eod_task_management.report_delivery', 0) AS acquired",
         );
-
-        locked = locks[0]?.acquired === 1;
-
+        locked = lock?.acquired === 1;
         if (!locked) {
             console.log("Another report delivery job is running.");
             return;
         }
 
-        // A previous worker may have stopped during an SMTP send.
-        // Do not automatically resend those reports.
-        await connection.execute(
-            `UPDATE shift_report_deliveries
-             SET delivery_status = 'Uncertain',
-                 last_error = 'Previous delivery worker stopped before recording its result.'
-             WHERE delivery_status = 'Sending'`,
+        const [reports] = await connection.execute<Candidate[]>(
+            `SELECT id, DATE_FORMAT(shift_date, '%Y-%m-%d') AS date, shift_name AS name
+             FROM shift_report_deliveries
+             WHERE delivery_status IN ('Sending', 'Pending')
+             ORDER BY (delivery_status = 'Sending') DESC, id
+             LIMIT 10`,
         );
-
-        for (let step = 0; step < 10; step++) {
-            const [settings] = await connection.execute<SettingsRow[]>(
-                `SELECT enabled
-                 FROM email_report_settings
-                 WHERE id = 1`,
-            );
-
-            if (!settings[0]?.enabled) {
-                console.log("Automatic email reports are disabled.");
-                return;
-            }
-
-            const [reports] = await connection.execute<DeliveryRow[]>(
-                `SELECT
-                    id,
-                    recipient_emails,
-                    report_subject,
-                    report_body
-                 FROM shift_report_deliveries
-                 WHERE delivery_status = 'Pending'
-                 ORDER BY id
-                 LIMIT 1`,
-            );
-
-            const report = reports[0];
-
-            if (!report) {
-                console.log("No pending report emails.");
-                return;
-            }
-
-            // Check credentials before marking a delivery as started.
-            if (!process.env.SMTP_USER || !process.env.SMTP_PASSWORD) {
-                throw new Error("Missing SMTP credentials.");
-            }
-
-            await connection.execute(
-                `UPDATE shift_report_deliveries
-                 SET delivery_status = 'Sending',
-                     attempts = attempts + 1,
-                     last_attempt_at = UTC_TIMESTAMP(),
-                     last_error = NULL
-                 WHERE id = ?`,
-                [report.id],
-            );
-
-            let result;
-
-            try {
-                result = await sendEmail({
-                    recipients: report.recipient_emails
-                        .split(",")
-                        .map((email) => email.trim())
-                        .filter((email) => email.length > 0),
-                    subject: report.report_subject,
-                    body: report.report_body,
-                });
-            } catch {
-                // A connection error can happen after SMTP acceptance.
-                await connection.execute(
-                    `UPDATE shift_report_deliveries
-                     SET delivery_status = 'Uncertain',
-                         last_error = 'SMTP attempt failed; check delivery before retrying.'
-                     WHERE id = ?`,
-                    [report.id],
-                );
-
-                console.error(
-                    `Report ${report.id}: delivery uncertain; review required.`,
-                );
-
-                continue;
-            }
-
-            const fullyAccepted =
-                result.accepted.length > 0 &&
-                result.rejected.length === 0;
-
-            await connection.execute(
-                `UPDATE shift_report_deliveries
-                 SET delivery_status = ?,
-                     sent_at = ?,
-                     message_id = ?,
-                     last_error = ?
-                 WHERE id = ?`,
-                [
-                    fullyAccepted ? "Sent" : "Uncertain",
-                    fullyAccepted ? new Date() : null,
-                    result.messageId,
-                    fullyAccepted
-                        ? null
-                        : "Not all recipients were accepted. Review before retrying.",
-                    report.id,
-                ],
-            );
-
-            console.log(
-                `Report ${report.id}: ${fullyAccepted ? "SMTP accepted" : "review required"
-                }.`,
-            );
+        for (const report of reports) {
+            await withShiftReportLock(connection, report, () => deliverReport(connection, report.id));
         }
     } finally {
         try {
             if (locked) {
-                await connection.execute(
-                    "SELECT RELEASE_LOCK('eod_task_management.report_delivery')",
-                );
+                await connection.execute("SELECT RELEASE_LOCK('eod_task_management.report_delivery')");
             }
         } finally {
             connection.release();

@@ -1,5 +1,6 @@
-import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import type { RowDataPacket } from "mysql2/promise";
 import { db } from "./db";
+import { withShiftReportLock } from "./shift-report-lock";
 import type { ShiftKey } from "./current-shift";
 import type { ShiftReportTask } from "./shift-report-data";
 
@@ -96,27 +97,26 @@ export async function queueShiftReport(
         }
     }
 
-    const [result] = await db.execute<ResultSetHeader>(
-        `INSERT INTO shift_report_deliveries (
-            shift_date,
-            shift_name,
-            recipient_emails,
-            report_subject,
-            report_body
-         )
-         VALUES (?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-            id = shift_report_deliveries.id`,
-        [
-            shift.date,
-            shift.name,
-            recipients.join(", "),
-            subject,
-            lines.join("\n"),
-        ],
-    );
+    const connection = await db.getConnection();
+    try {
+        const queued = await withShiftReportLock(connection, shift, async () => {
+            const [existing] = await connection.execute<RowDataPacket[]>(
+                "SELECT id FROM shift_report_deliveries WHERE shift_date = ? AND shift_name = ?",
+                [shift.date, shift.name],
+            );
+            if (existing.length) return false;
 
-    return {
-        queued: result.affectedRows === 1,
-    };
+            await connection.execute(
+                `INSERT INTO shift_report_deliveries (
+                    shift_date, shift_name, recipient_emails, report_subject, report_body
+                 )
+                 VALUES (?, ?, ?, ?, ?)`,
+                [shift.date, shift.name, recipients.join(", "), subject, lines.join("\n")],
+            );
+            return true;
+        });
+        return { queued: queued ?? false };
+    } finally {
+        connection.release();
+    }
 }

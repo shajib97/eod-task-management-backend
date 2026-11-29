@@ -1,4 +1,4 @@
-import type { RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { db } from "./db";
 import type { ShiftKey } from "./current-shift";
 
@@ -13,8 +13,8 @@ export interface ShiftReportTask extends RowDataPacket {
     nextShiftName: ShiftKey["name"] | null;
 }
 
-export async function getShiftReportData(shift: ShiftKey) {
-    const [tasks] = await db.execute<ShiftReportTask[]>(
+export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolConnection, "execute"> = db) {
+    const [tasks] = await connection.execute<ShiftReportTask[]>(
         `
         SELECT
             t.id,

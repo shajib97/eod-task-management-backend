@@ -1,6 +1,7 @@
 import type { OperatorAccess } from "../lib/permissions";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "../lib/db";
+import { shiftReportLockName } from "../lib/shift-report-lock";
 import {
     getCurrentShiftKey,
     type ShiftKey,
@@ -59,7 +60,7 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
     }
 
     const connection = await db.getConnection();
-    const lockName = "eod_task_management.report_delivery";
+    const lockName = shiftReportLockName(shift);
     let locked = false;
     let outcome = "failed";
 
@@ -123,7 +124,7 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
                 ) {
                     outcome = "smtp";
                 } else {
-                    const tasks = await getShiftReportData(shift);
+                    const tasks = await getShiftReportData(shift, connection);
 
                     const completed = tasks.filter(
                         (task) => task.reportStatus === "Completed",
