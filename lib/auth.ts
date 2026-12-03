@@ -4,6 +4,7 @@ import { APIError, createAuthMiddleware } from "better-auth/api";
 import { sendEmail } from "./mailer";
 import { db } from "./db";
 import { getApprovedAccess } from "./access-list";
+import { sessionIdleSeconds } from "./session-idle";
 import { consumeAuthQuota } from "./auth-quota";
 
 const fifteenMinutes = 15 * 60_000;
@@ -58,6 +59,17 @@ async function deliverPasswordEmail({ user, url, token }: PasswordEmail, invitat
 
 export const auth = betterAuth({
     database: db,
+    session: { disableSessionRefresh: true },
+    databaseHooks: {
+        session: {
+            create: {
+                async before(session) {
+                    const expiresAt = new Date(session.updatedAt.getTime() + sessionIdleSeconds * 1000);
+                    return { data: { ...session, expiresAt } };
+                },
+            },
+        },
+    },
     rateLimit: { enabled: true, storage: "database", modelName: "auth_rate_limit" },
     advanced: { ipAddress: { ipAddressHeaders: ["x-eod-client-ip"] } },
     disabledPaths: ["/sign-up/email", "/verify-email", "/send-verification-email"],

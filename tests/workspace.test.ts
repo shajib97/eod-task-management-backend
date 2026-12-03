@@ -14,6 +14,7 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.match(target.pathname, /^\/eod_[a-z0-9_]*test[a-z0-9_]*$/i);
     const setup = await mysql.createConnection({ uri: target.href, multipleStatements: true });
     t.after(() => setup.end());
+    await setup.query("SET time_zone = '+00:00'");
     const [existing] = await setup.query<mysql.RowDataPacket[]>("SHOW TABLES");
     assert.equal(existing.length, 0, "Use an empty test database.");
     for (const path of ["better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql"]) {
@@ -246,4 +247,46 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal(delivery.requestedByEmail, officerEmail);
     assert.equal(delivery.reportBody, delivered.at(-1)?.text);
     assert.equal((await (await api("/reports/send", officer, manualQueued)).json()).status, "already-sent");
+
+    const browserSignIn = await request("/api/auth/sign-in/email", {
+        body: { email: officerEmail, password: newPassword, rememberMe: false },
+        ip: "192.0.2.42",
+    });
+    assert.equal(browserSignIn.status, 200);
+    const idleCookie = browserSignIn.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    const authSession = await (await request("/api/auth/get-session", { cookie: idleCookie })).json();
+    const sessionId = authSession.session.id;
+    const initial = await (await api("/session", idleCookie)).json();
+    assert.ok(initial.remainingMs >= 890_000 && initial.remainingMs <= 900_000);
+    assert.equal(Object.hasOwn(initial, "sessionId"), false);
+    assert.ok(Date.parse(authSession.session.expiresAt) - Date.now() <= 900_000);
+
+    await setup.execute(
+        "UPDATE `session` SET updatedAt = UTC_TIMESTAMP(3) - INTERVAL 2 MINUTE, expiresAt = UTC_TIMESTAMP(3) + INTERVAL 13 MINUTE WHERE id = ?",
+        [sessionId],
+    );
+    const before = await (await api("/session", idleCookie)).json();
+    assert.ok(before.remainingMs >= 770_000 && before.remainingMs <= 780_000);
+    assert.equal((await api("/shifts/sync", idleCookie, {})).status, 200);
+    const afterSync = await (await api("/session", idleCookie)).json();
+    assert.ok(afterSync.remainingMs <= before.remainingMs, "Background shift refresh must not extend the session");
+
+    const touched = await api("/session/activity", idleCookie, { ageMs: 20_000 });
+    assert.equal(touched.status, 200);
+    const activity = await touched.json();
+    assert.ok(activity.remainingMs >= 870_000 && activity.remainingMs <= 880_000);
+    const fromAnotherTab = await (await api("/session/activity", idleCookie, { ageMs: 60_000 })).json();
+    assert.ok(fromAnotherTab.remainingMs >= 870_000 && fromAnotherTab.remainingMs <= 880_000);
+    assert.equal((await api("/session/activity", idleCookie, { ageMs: -1 })).status, 400);
+
+    await setup.execute(
+        "UPDATE `session` SET updatedAt = UTC_TIMESTAMP(3) - INTERVAL 16 MINUTE, expiresAt = UTC_TIMESTAMP(3) - INTERVAL 1 MINUTE WHERE id = ?",
+        [sessionId],
+    );
+    assert.equal((await api("/session", idleCookie)).status, 401);
+    assert.equal((await api("/session/activity", idleCookie, { ageMs: 0 })).status, 401);
+    assert.equal(await (await request("/api/auth/get-session", { cookie: idleCookie })).json(), null);
+
+    await setup.execute("UPDATE `session` SET updatedAt = UTC_TIMESTAMP(3) - INTERVAL 16 MINUTE WHERE userId = (SELECT id FROM `user` WHERE email = ?)", [officerEmail]);
+    assert.equal((await api("/session", officer)).status, 401, "An older session with a later expiry still has a 15-minute idle limit");
 });

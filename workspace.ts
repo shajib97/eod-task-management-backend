@@ -9,6 +9,7 @@ import { getShiftReportData } from "./lib/shift-report-data";
 import { getShiftTasks } from "./lib/shift-tasks";
 import { getTaskTemplates } from "./lib/task-templates";
 import { sendSelectedShiftReport } from "./services/reports";
+import { recordSessionActivity } from "./services/session-activity";
 import { saveEmailReportSettings } from "./services/settings";
 import { addTask, generateShiftChecklist, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
 import { addTaskTemplate, renameTaskTemplate, updateTemplateStatus } from "./services/task-templates";
@@ -78,8 +79,13 @@ function parseShift(request: Request): ShiftKey {
 
 workspace.use(express.json({ limit: "64kb" }));
 
-workspace.get("/session", read((_request, access) => access));
-workspace.get("/session/admin", read((_request, access) => access, requireAdmin));
+function publicSession(_request: Request, { user, role, expiresAt }: OperatorAccess) {
+    return { user, role, remainingMs: Date.parse(expiresAt) - Date.now() };
+}
+
+workspace.get("/session", read(publicSession));
+workspace.get("/session/admin", read(publicSession, requireAdmin));
+workspace.post("/session/activity", write(recordSessionActivity));
 workspace.get("/shifts/current", read(getCurrentShiftKey));
 workspace.get("/tasks", read((request) => {
     const shift = parseShift(request);

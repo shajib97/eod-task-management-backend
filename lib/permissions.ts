@@ -2,11 +2,14 @@ import { fromNodeHeaders } from "better-auth/node";
 import type { Request } from "express";
 import { auth } from "./auth";
 import { getApprovedAccess } from "./access-list";
+import { sessionIdleDeadline } from "./session-idle";
 import { RequestError } from "./request-error";
 
 export type OperatorAccess = {
     user: { id: string; email: string; name: string };
     role: "admin" | "operator";
+    sessionId: string;
+    expiresAt: string;
 };
 
 export async function requireOperator(request: Request): Promise<OperatorAccess> {
@@ -15,7 +18,8 @@ export async function requireOperator(request: Request): Promise<OperatorAccess>
         query: { disableCookieCache: true },
     });
 
-    if (!session) {
+    const expiresAt = session ? sessionIdleDeadline(session.session) : 0;
+    if (!session || expiresAt <= Date.now()) {
         throw new RequestError(401, "Sign in to continue.", "SIGN_IN_REQUIRED");
     }
 
@@ -29,7 +33,10 @@ export async function requireOperator(request: Request): Promise<OperatorAccess>
     }
 
     const { id, email, name } = session.user;
-    return { user: { id, email, name }, role: access.role };
+    return {
+        user: { id, email, name }, role: access.role,
+        sessionId: session.session.id, expiresAt: new Date(expiresAt).toISOString(),
+    };
 }
 
 export async function requireAdmin(request: Request): Promise<OperatorAccess> {
