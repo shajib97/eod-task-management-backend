@@ -55,7 +55,7 @@ For an existing installation with the workspace tables, apply **only** `002-auth
 ## Auth and network configuration
 
 - Use SMTP credentials on Express for set-password invitations, password recovery, and report email. An approval in **Users** sends a password link. An administrator can resend it for active accounts that have yet to set a password. The first administrator can use the bootstrap command above. Accounts left unverified by the old sign-up flow can request a new password link from the sign-in page once their email has an active approval. Setting the password from the link confirms ownership and revokes earlier sessions. Review accounts manually verified before this release and ask mailbox owners to reset uncertain credentials.
-- Password links have a 15-minute cooldown per approved address and a shared allowance of 100 sends per 24-hour window. Sign-in has its existing per-IP limit plus 10 attempts per approved address per 15-minute window. These limits use the existing `auth_rate_limit` table.
+- Public recovery and admin invitations each have their own 15-minute cooldown per approved address and allowance of 100 sends per 24-hour window. Public recovery sends email in the background. Recovery links expire after one hour, and invitation links expire after 24 hours. Sign-in retains the per-IP limit and allows up to 10 attempts per approved address and trusted source IP per 15 minutes. These limits use the existing `auth_rate_limit` table.
 - For a public frontend, set `NODE_ENV=production` on the backend and use a shared random `AUTH_PROXY_SECRET` of at least 32 bytes on both servers. Next.js forwards the address supplied by the trusted ingress. Express accepts the forwarded address only with the shared secret. Follow the frontend README to configure the ingress header.
 - Keep Express reachable only from Next.js and authorized internal services. For containers, binding to `0.0.0.0` is for private networking. Avoid publishing the Express port to the internet. Use TLS when traffic crosses an untrusted network.
 - For loopback development with a local `BETTER_AUTH_URL`, the two services can run without the proxy secret. Local browser auth attempts share one rate-limit bucket. Rate limits remain enabled in development.
@@ -70,7 +70,7 @@ npm run jobs:reports
 npm run jobs:reports -- --send
 ```
 
-The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker take a lock for the individual shift. Stop the old backend and report worker before switching to this locking scheme. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
+The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker take a lock for the individual shift. An operator can manually send a pending report using its saved content and recipients. Stop the old backend and report worker before switching to this locking scheme. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
 
 `npm run test:email` sends the existing dummy report to `REPORT_TEST_TO`.
 

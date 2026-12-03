@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import mysql from "mysql2/promise";
 import nodemailer from "nodemailer";
 
@@ -29,9 +30,19 @@ test("invitation-only access, account throttling, workspace writes and report de
         AUTH_PROXY_SECRET: secret, SMTP_USER: "sender@example.test", SMTP_PASSWORD: "fixture",
     });
     const delivered: { text: string; to: string[] }[] = [];
+    const recovery = new EventEmitter();
+    const recoveryStarted = once(recovery, "started");
+    const releaseRecovery = once(recovery, "release");
+    const recoveryFinished = once(recovery, "finished");
+    t.after(() => { recovery.emit("release"); });
     t.mock.method(nodemailer, "createTransport", () => ({
         close() {},
         async sendMail(mail: { text: string; to: string[] }) {
+            if (mail.to.includes("officer@example.test") && !delivered.some(entry => entry.to.includes("officer@example.test"))) {
+                recovery.emit("started");
+                await releaseRecovery;
+                recovery.emit("finished");
+            }
             delivered.push(mail);
             return { accepted: mail.to, rejected: [], messageId: "test-message" };
         },
@@ -98,10 +109,20 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal((await signIn(officerEmail, password, officerIp)).status, 403);
     assert.equal(delivered.length, 0, "Blocked sign-ins and legacy verification routes must not send email");
 
-    async function pickUpPasswordLink(email: string, ip: string) {
+    async function latestPasswordLink(email: string, hours: number) {
         const link = delivered.filter(mail => mail.to.includes(email)).at(-1)?.text.match(/https?:\/\/[^\s]+/)?.[0];
         assert.ok(link);
         const url = new URL(link);
+        const token = url.pathname.split("/").at(-1);
+        const record = await internalAdapter.findVerificationValue("reset-password:" + token);
+        assert.ok(record);
+        const remaining = record.expiresAt.getTime() - Date.now();
+        assert.ok(Math.abs(remaining - hours * 3_600_000) < 60_000, "Unexpected link lifetime");
+        return url;
+    }
+
+    async function pickUpPasswordLink(email: string, ip: string, hours = 24) {
+        const url = await latestPasswordLink(email, hours);
         assert.equal(url.origin, origin);
         const callback = await request(url.pathname + url.search, { ip });
         assert.equal(callback.status, 302);
@@ -118,12 +139,26 @@ test("invitation-only access, account throttling, workspace writes and report de
 
     assert.deepEqual(await inviteApprovedUser(adminEmail), { invitation: "sent" });
     const admin = await pickUpPasswordLink(adminEmail, adminIp);
-    assert.equal((await resetRequest(officerEmail, officerIp)).status, 200);
-    const mailCount = delivered.length;
+    const pendingRecovery = resetRequest(officerEmail, officerIp);
+    try {
+        const response = await Promise.race([
+            pendingRecovery,
+            delay(1500, undefined, { ref: false }).then(() => { throw new Error("Public recovery waited for SMTP"); }),
+        ]);
+        assert.equal(response.status, 200);
+        await recoveryStarted;
+        assert.equal(delivered.some(mail => mail.to.includes(officerEmail)), false);
+    } finally {
+        recovery.emit("release");
+    }
+    await recoveryFinished;
+    await latestPasswordLink(officerEmail, 1);
     assert.equal((await resetRequest(officerEmail, "192.0.2.99")).status, 200);
-    assert.equal(delivered.length, mailCount, "Password email cooldown applies across client IPs");
+    await setup.execute("UPDATE auth_rate_limit SET count = 100 WHERE `key` LIKE 'eod:recovery-email-total:%'");
+    assert.deepEqual(await inviteApprovedUser(officerEmail), { invitation: "sent" });
     const officer = await pickUpPasswordLink(officerEmail, officerIp);
     assert.equal((await signIn(officerEmail, password, officerIp)).status, 401);
+    assert.equal(delivered.filter(mail => mail.to.includes(officerEmail)).length, 2);
 
     const invitedEmail = "invitee@example.test";
     assert.equal((await api("/users", officer, { email: invitedEmail, role: "operator" })).status, 403);
@@ -132,10 +167,13 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal(delivered.filter(mail => mail.to.includes(invitedEmail)).length, 1);
     const users = await (await api("/users", admin)).json();
     assert.equal(users.find((user: { email: string }) => user.email === invitedEmail).accountReady, 0);
+    const { consumeAuthQuota } = await import("../lib/auth-quota");
+    const saturatedIp = "192.0.2.40";
     for (let attempt = 0; attempt < 10; attempt++) {
-        assert.equal((await signIn(invitedEmail, password, `192.0.2.${20 + attempt}`)).status, 401);
+        assert.equal(await consumeAuthQuota("signin-source", JSON.stringify([officerEmail, saturatedIp]), 10, 900_000), true);
     }
-    assert.equal((await signIn(invitedEmail.toUpperCase(), password, "192.0.2.40")).status, 429);
+    assert.equal((await signIn(officerEmail.toUpperCase(), newPassword, saturatedIp)).status, 429);
+    assert.equal((await signIn(officerEmail, newPassword, "192.0.2.41")).status, 200);
     assert.equal((await api("/settings/email", officer)).status, 403);
     assert.equal((await api("/settings/email", admin, { recipientEmails: "recipient@example.test", automaticReports: "on" })).status, 200);
     assert.equal((await api("/settings/email", admin, { recipientEmails: "reports@example.test" })).status, 200);
@@ -196,4 +234,16 @@ test("invitation-only access, account throttling, workspace writes and report de
     await deliverShiftReports();
     const [[recovered]] = await setup.query<mysql.RowDataPacket[]>("SELECT delivery_status FROM shift_report_deliveries WHERE shift_date = ?", [scheduled.date]);
     assert.equal(recovered.delivery_status, "Uncertain");
+
+    const queued = { date: "2020-01-03", name: "night" } as const;
+    assert.deepEqual(await queueShiftReport(queued, []), { queued: true });
+    await api("/settings/email", admin, { recipientEmails: "updated@example.test", automaticReports: "off" });
+    const manualQueued = { date: queued.date, shift: queued.name };
+    assert.equal((await (await api("/reports/send", officer, manualQueued)).json()).status, "sent");
+    assert.deepEqual(delivered.at(-1)?.to, ["reports@example.test"]);
+    const delivery = await (await api(`/reports/delivery?date=${queued.date}&shift=${queued.name}`, officer)).json();
+    assert.equal(delivery.deliveryStatus, "Sent");
+    assert.equal(delivery.requestedByEmail, officerEmail);
+    assert.equal(delivery.reportBody, delivered.at(-1)?.text);
+    assert.equal((await (await api("/reports/send", officer, manualQueued)).json()).status, "already-sent");
 });
