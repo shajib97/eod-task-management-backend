@@ -14,6 +14,7 @@ import { saveEmailReportSettings } from "./services/settings";
 import { addTask, generateShiftChecklist, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
 import { addTaskTemplate, renameTaskTemplate, updateTemplateStatus } from "./services/task-templates";
 import { addApprovedUser, manageApprovedUser, resendInvitation } from "./services/users";
+import { getAuditEvents } from "./services/audit-events";
 import { getApprovedUsers, getHandovers, getRecentTaskActivity, getTaskHistory } from "./services/workspace-queries";
 
 export const workspace = express.Router();
@@ -96,6 +97,7 @@ workspace.get("/recent-activity", read(getRecentTaskActivity));
 workspace.get("/handovers", read(getHandovers));
 workspace.get("/reports", read((request) => getShiftReportData(parseShift(request))));
 workspace.get("/reports/delivery", read((request) => getReportDeliveryStatus(parseShift(request))));
+workspace.get("/audit-events", read(getAuditEvents, requireAdmin));
 workspace.get("/users", read(getApprovedUsers, requireAdmin));
 workspace.get("/templates", read(getTaskTemplates, requireAdmin));
 workspace.get("/settings/email", read(getEmailReportSettings, requireAdmin));

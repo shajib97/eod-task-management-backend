@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS audit_events (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    occurred_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    request_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    category VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    action VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    outcome ENUM('success', 'denied', 'failure', 'started', 'uncertain') NOT NULL,
+    actor_type ENUM('user', 'system', 'anonymous') NOT NULL,
+    actor_id VARCHAR(36) DEFAULT NULL,
+    actor_email VARCHAR(254) DEFAULT NULL,
+    actor_role ENUM('admin', 'operator') DEFAULT NULL,
+    actor_service VARCHAR(40) DEFAULT NULL,
+    target_type VARCHAR(32) NOT NULL,
+    target_id VARCHAR(254) DEFAULT NULL,
+    details JSON NOT NULL,
+    PRIMARY KEY (id),
+    KEY ix_audit_time (occurred_at, id),
+    KEY ix_audit_category (category, id),
+    KEY ix_audit_actor (actor_email, id),
+    KEY ix_audit_outcome (outcome, id),
+    KEY ix_audit_request (request_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

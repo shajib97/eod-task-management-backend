@@ -1,4 +1,5 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import { appendAuditEvent } from "./audit";
 
 type ShiftKey = {
     date: string;
@@ -41,6 +42,14 @@ export async function handOverPendingTasks(connection: PoolConnection, from: Shi
          WHERE id = ?`,
                 [to.date, to.name, task.id],
             );
+        }
+
+        if (tasks.length) {
+            await appendAuditEvent(connection, {
+                action: "tasks.handed_over", actor: { type: "system", service: "shift-worker" },
+                target: { type: "shift", id: `${from.date} ${from.name}` },
+                details: { taskCount: tasks.length, destinationDate: to.date, destinationShift: to.name },
+            });
         }
 
         await connection.commit();

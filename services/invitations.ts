@@ -1,7 +1,8 @@
+import { appendObservedAuditEvent, type AuditActor } from "../lib/audit";
 import { auth, sendInvitationLink } from "../lib/auth";
 import { getApprovedAccess } from "../lib/access-list";
 
-export async function inviteApprovedUser(email: string) {
+async function deliverInvitation(email: string) {
     const approved = await getApprovedAccess(email);
     if (!approved) return { invitation: "inactive" } as const;
 
@@ -28,4 +29,15 @@ export async function inviteApprovedUser(email: string) {
         console.error("Invitation could not be sent:", error instanceof Error ? error.message : "unknown error");
         return { invitation: "failed" } as const;
     }
+}
+
+export async function inviteApprovedUser(email: string, actor: AuditActor = { type: "system", service: "invitation-cli" }) {
+    const result = await deliverInvitation(email);
+    await appendObservedAuditEvent({
+        action: "access.invitation", actor,
+        outcome: result.invitation === "sent" ? "success" : result.invitation === "failed" ? "failure" : "denied",
+        target: { type: "approval", id: result.invitation !== "inactive" ? email.trim().toLowerCase() : undefined },
+        details: { invitation: result.invitation },
+    });
+    return result;
 }

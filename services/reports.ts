@@ -1,5 +1,7 @@
 import type { OperatorAccess } from "../lib/permissions";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { appendAuditEvent, auditUser } from "../lib/audit";
+import { inTransaction } from "../lib/transaction";
 import { db } from "../lib/db";
 import { withShiftReportLock } from "../lib/shift-report-lock";
 import {
@@ -88,51 +90,73 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
                 ? { subject: existing.report_subject, body: existing.report_body }
                 : await createManualReport(shift, access, connection);
 
-            if (existing) {
-                const [claimed] = await connection.execute<ResultSetHeader>(
-                    `UPDATE shift_report_deliveries
-                     SET delivery_status = 'Sending', attempts = attempts + 1,
-                         last_attempt_at = UTC_TIMESTAMP(), last_error = NULL,
-                         requested_by_user_id = ?, requested_at = UTC_TIMESTAMP()
-                     WHERE id = ? AND delivery_status = 'Pending'`,
-                    [access.user.id, existing.id],
-                );
-                if (claimed.affectedRows !== 1) return "review";
-            } else {
-                await connection.execute(
-                    `INSERT INTO shift_report_deliveries (
-                        shift_date, shift_name, recipient_emails, report_subject, report_body,
-                        delivery_status, attempts, last_attempt_at, requested_by_user_id, requested_at
-                     ) VALUES (?, ?, ?, ?, ?, 'Sending', 1, UTC_TIMESTAMP(), ?, UTC_TIMESTAMP())`,
-                    [date, name, recipients.join(", "), subject, body, access.user.id],
-                );
-            }
+            const actor = auditUser(access);
+            const target = { type: "report", id: `${date} ${name}` } as const;
+            const claimed = await inTransaction(async () => {
+                if (existing) {
+                    const [claimed] = await connection.execute<ResultSetHeader>(
+                        `UPDATE shift_report_deliveries
+                         SET delivery_status = 'Sending', attempts = attempts + 1,
+                             last_attempt_at = UTC_TIMESTAMP(), last_error = NULL,
+                             requested_by_user_id = ?, requested_at = UTC_TIMESTAMP()
+                         WHERE id = ? AND delivery_status = 'Pending'`,
+                        [access.user.id, existing.id],
+                    );
+                    if (claimed.affectedRows !== 1) return false;
+                } else {
+                    await connection.execute(
+                        `INSERT INTO shift_report_deliveries (
+                            shift_date, shift_name, recipient_emails, report_subject, report_body,
+                            delivery_status, attempts, last_attempt_at, requested_by_user_id, requested_at
+                         ) VALUES (?, ?, ?, ?, ?, 'Sending', 1, UTC_TIMESTAMP(), ?, UTC_TIMESTAMP())`,
+                        [date, name, recipients.join(", "), subject, body, access.user.id],
+                    );
+                }
+                await appendAuditEvent(connection, {
+                    action: "reports.delivery", actor, target, outcome: "started",
+                    details: { mode: "manual", recipientCount: recipients.length },
+                });
+                return true;
+            }, connection);
+            if (!claimed) return "review";
 
             try {
                 const result = await sendEmail({ recipients, subject, body });
                 const accepted = result.accepted.length === recipients.length && result.rejected.length === 0;
-                await connection.execute(
-                    `UPDATE shift_report_deliveries
-                     SET delivery_status = ?, sent_at = ?, message_id = ?, last_error = ?
-                     WHERE shift_date = ? AND shift_name = ?`,
-                    [
-                        accepted ? "Sent" : "Uncertain",
-                        accepted ? new Date() : null,
-                        result.messageId,
-                        accepted ? null : "Not all recipients were accepted; review before retrying.",
-                        date, name,
-                    ],
-                );
+                await inTransaction(async () => {
+                    await connection.execute(
+                        `UPDATE shift_report_deliveries
+                         SET delivery_status = ?, sent_at = ?, message_id = ?, last_error = ?
+                         WHERE shift_date = ? AND shift_name = ?`,
+                        [
+                            accepted ? "Sent" : "Uncertain",
+                            accepted ? new Date() : null,
+                            result.messageId,
+                            accepted ? null : "Not all recipients were accepted; review before retrying.",
+                            date, name,
+                        ],
+                    );
+                    await appendAuditEvent(connection, {
+                        action: "reports.delivery", actor, target, outcome: accepted ? "success" : "uncertain",
+                        details: { mode: "manual", state: accepted ? "Sent" : "Uncertain" },
+                    });
+                }, connection);
                 return accepted ? "sent" : "review";
             } catch (error) {
                 console.error("Manual SMTP delivery could not be confirmed:", error instanceof Error ? error.message : error);
-                await connection.execute(
-                    `UPDATE shift_report_deliveries
-                     SET delivery_status = 'Uncertain',
-                         last_error = 'Delivery could not be confirmed; review before retrying.'
-                     WHERE shift_date = ? AND shift_name = ?`,
-                    [date, name],
-                );
+                await inTransaction(async () => {
+                    await connection.execute(
+                        `UPDATE shift_report_deliveries
+                         SET delivery_status = 'Uncertain',
+                             last_error = 'Delivery could not be confirmed; review before retrying.'
+                         WHERE shift_date = ? AND shift_name = ?`,
+                        [date, name],
+                    );
+                    await appendAuditEvent(connection, {
+                        action: "reports.delivery", actor, target, outcome: "uncertain",
+                        details: { mode: "manual", state: "Uncertain" },
+                    });
+                }, connection);
                 return "review";
             }
         });

@@ -2,6 +2,8 @@ import type { OperatorAccess } from "../lib/permissions";
 import { RequestError } from "../lib/request-error";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "../lib/db";
+import { appendAuditEvent, auditUser } from "../lib/audit";
+import { inTransaction } from "../lib/transaction";
 import { inviteApprovedUser } from "./invitations";
 
 interface ApprovedUser extends RowDataPacket {
@@ -29,7 +31,7 @@ function readEmail(formData: { get(key: string): unknown }) {
     return email;
 }
 
-export async function addApprovedUser(formData: { get(key: string): unknown }) {
+export async function addApprovedUser(formData: { get(key: string): unknown }, access: OperatorAccess) {
     const email = readEmail(formData);
     const role = formData.get("role");
 
@@ -38,11 +40,13 @@ export async function addApprovedUser(formData: { get(key: string): unknown }) {
     }
 
     try {
-        await db.execute(
-            `INSERT INTO allowed_emails (email, role, is_active)
-             VALUES (?, ?, 1)`,
-            [email, role]
-        );
+        await inTransaction(async connection => {
+            await connection.execute("INSERT INTO allowed_emails (email, role, is_active) VALUES (?, ?, 1)", [email, role]);
+            await appendAuditEvent(connection, {
+                action: "access.approved", actor: auditUser(access), target: { type: "approval", id: email },
+                details: { assignedRole: role },
+            });
+        });
     } catch (error) {
         if (
             error instanceof Error &&
@@ -57,11 +61,11 @@ export async function addApprovedUser(formData: { get(key: string): unknown }) {
 
         throw error;
     }
-    return inviteApprovedUser(email);
+    return inviteApprovedUser(email, auditUser(access));
 }
 
-export async function resendInvitation(formData: { get(key: string): unknown }) {
-    return inviteApprovedUser(readEmail(formData));
+export async function resendInvitation(formData: { get(key: string): unknown }, access: OperatorAccess) {
+    return inviteApprovedUser(readEmail(formData), auditUser(access));
 }
 
 export async function manageApprovedUser(formData: { get(key: string): unknown }, access: OperatorAccess) {
@@ -142,12 +146,13 @@ export async function manageApprovedUser(formData: { get(key: string): unknown }
             );
         }
 
+        const wasActive = Boolean(target.is_active);
         if (operation === "remove") {
             await connection.execute(
                 `DELETE FROM allowed_emails WHERE email = ?`,
                 [target.email]
             );
-        } else {
+        } else if (wasActive !== (operation === "activate")) {
             await connection.execute(
                 `UPDATE allowed_emails
                  SET is_active = ?
@@ -157,6 +162,14 @@ export async function manageApprovedUser(formData: { get(key: string): unknown }
                     target.email,
                 ]
             );
+        }
+
+        if (operation === "remove" || wasActive !== (operation === "activate")) {
+            await appendAuditEvent(connection, {
+                action: operation === "remove" ? "access.removed" : operation === "activate" ? "access.activated" : "access.deactivated",
+                actor: auditUser(access), target: { type: "approval", id: target.email },
+                details: { assignedRole: target.role, wasActive },
+            });
         }
 
         await connection.commit();

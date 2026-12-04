@@ -17,6 +17,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
 | Task templates | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name}` | Admin |
 | Report recipients | `GET` and `POST /api/workspace/settings/email` | Admin |
+| Audit Log | `GET /api/workspace/audit-events` | Admin |
 
 Braces list alternative path segments. The workspace routes are registered in [workspace.ts](workspace.ts).
 
@@ -43,7 +44,7 @@ Use `npm start` to run the service without watch mode and `npm run typecheck` to
 
 ## MySQL setup and upgrade
 
-For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), and [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
+For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), and [003-audit-events.sql](schema/003-audit-events.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
 
 ```powershell
 npm run invite:user -- admin@example.com
@@ -51,7 +52,15 @@ npm run invite:user -- admin@example.com
 
 The command only sends to actively approved addresses that need to set a password.
 
-For an existing installation with the workspace tables, apply **only** `002-auth-rate-limit.sql` before starting the new backend. Apply it with a schema administrator or migration account. It adds a table for Better Auth's per-client rate limits, shared across backend instances. If the runtime account has table-level permissions, grant it SELECT, INSERT, UPDATE, and DELETE on `auth_rate_limit`. Existing tables and records stay in place. New connections set their SQL session time zone to UTC. Dhaka time is applied when formatting output.
+For an existing installation, apply the pending migrations in order with a schema administrator or migration account before starting the updated backend and workers. Migration `002` adds shared rate limits and needs SELECT, INSERT, UPDATE, and DELETE on `auth_rate_limit`. Migration `003` adds `audit_events` and needs SELECT and INSERT on that table. New connections set their SQL session time zone to UTC. The UI displays Dhaka time.
+
+## Audit log
+
+- Events include a UTC timestamp, actor, action, target, outcome, and request ID. Coverage includes successful sign-ins and known-account sign-in failures, session termination recorded by Better Auth, password changes, access approvals and invitations, restricted-route denials for signed-in operators, task changes and handovers, template changes, report queueing and delivery, email settings, and audit reads. Sign-in failures rejected before the application hooks and silent session expiry are outside that coverage.
+- The admin endpoint returns up to 50 entries in descending event ID order. It accepts `category`, `outcome`, exact actor email in `actor`, `requestId`, and Dhaka calendar dates as `from` and `to` in YYYY-MM-DD format. Both dates are inclusive. Pass the returned `nextBefore` as `before` with the same filters to retrieve the next page.
+- Workspace mutations and report state changes write their events in the same database transaction. Better Auth hooks and completed invitation sends use best-effort audit writes and report failures to the server log. SMTP acceptance records the sending server's response. Delivery events marked uncertain require review.
+- Audit details contain selected IDs, status values, and counts. Keep raw request payloads, passwords, tokens, task notes, email content, and report recipient lists out of events. Actor and approval email addresses are personal data. Protect the database and its backups, limit access, and set a retention schedule based on your organization's requirements.
+- The application appends events and exposes no edit or delete route. For database-level enforcement, use a migration account for schema changes and restrict the runtime role to SELECT and INSERT on `audit_events`. Configure table-specific grants without broader grants that allow changes to audit records. Manage retention with a separate privileged account. Collection starts after rollout and no scheduled purge is configured.
 
 ## Auth and network configuration
 

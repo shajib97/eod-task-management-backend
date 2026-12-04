@@ -1,5 +1,6 @@
 import express, { type ErrorRequestHandler } from "express";
 import { toNodeHandler } from "better-auth/node";
+import { auditRequestContext } from "./lib/audit";
 import { protectAuthIngress } from "./lib/auth-ingress";
 import { auth } from "./lib/auth";
 import { respondToError } from "./lib/http-errors";
@@ -13,6 +14,8 @@ app.use((_request, response, next) => {
     response.set("Cache-Control", "no-store");
     next();
 });
+
+app.use("/api", auditRequestContext);
 
 app.get("/health", (_request, response) => {
     response.json({ status: "ok" });

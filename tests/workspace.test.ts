@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
@@ -6,7 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import mysql from "mysql2/promise";
 import nodemailer from "nodemailer";
 
-test("invitation-only access, account throttling, workspace writes and report delivery", {
+type AuditPage = Awaited<ReturnType<typeof import("../services/audit-events").getAuditEvents>>;
+
+test("invitation-only access, account throttling, workspace writes, report delivery and audit logging", {
     skip: !process.env.TEST_DATABASE_URL && "Provide a disposable empty MySQL database",
     timeout: 30000,
 }, async (t) => {
@@ -17,7 +20,7 @@ test("invitation-only access, account throttling, workspace writes and report de
     await setup.query("SET time_zone = '+00:00'");
     const [existing] = await setup.query<mysql.RowDataPacket[]>("SHOW TABLES");
     assert.equal(existing.length, 0, "Use an empty test database.");
-    for (const path of ["better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql"]) {
+    for (const path of ["better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql", "schema/003-audit-events.sql"]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
     await setup.query("INSERT INTO allowed_emails (email, role) VALUES ('officer@example.test', 'operator'), ('admin@example.test', 'admin')");
@@ -163,7 +166,10 @@ test("invitation-only access, account throttling, workspace writes and report de
 
     const invitedEmail = "invitee@example.test";
     assert.equal((await api("/users", officer, { email: invitedEmail, role: "operator" })).status, 403);
-    assert.deepEqual(await (await api("/users", admin, { email: invitedEmail, role: "operator" })).json(), { invitation: "sent" });
+    const approved = await api("/users", admin, { email: invitedEmail, role: "operator" });
+    assert.deepEqual(await approved.json(), { invitation: "sent" });
+    const approvalRequestId = approved.headers.get("x-request-id");
+    assert.match(approvalRequestId ?? "", /^[a-f\d-]{36}$/);
     assert.deepEqual(await (await api("/users/invite", admin, { email: invitedEmail })).json(), { invitation: "throttled" });
     assert.equal(delivered.filter(mail => mail.to.includes(invitedEmail)).length, 1);
     const users = await (await api("/users", admin)).json();
@@ -187,6 +193,10 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal((await api("/tasks/status", officer, { id: String(task.id), status: "Completed" })).status, 204);
     const [audit] = await (await api("/task-history", officer)).json();
     assert.equal(audit.changedByEmail, "officer@example.test");
+    const note = "Private task note excluded from the audit log";
+    assert.equal((await (await api("/tasks/notes", officer, {
+        id: String(task.id), notes: note, originalNotes: "",
+    })).json()).success, true);
     const [[zone]] = await db.query<mysql.RowDataPacket[]>("SELECT @@session.time_zone AS zone");
     assert.equal(zone.zone, "+00:00");
 
@@ -248,6 +258,109 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal(delivery.reportBody, delivered.at(-1)?.text);
     assert.equal((await (await api("/reports/send", officer, manualQueued)).json()).status, "already-sent");
 
+    const workerReport = { date: "2020-01-04", name: "night" } as const;
+    assert.equal((await api("/settings/email", admin, { recipientEmails: "updated@example.test", automaticReports: "on" })).status, 200);
+    assert.deepEqual(await queueShiftReport(workerReport, []), { queued: true });
+    await deliverShiftReports();
+
+    assert.equal((await request("/api/auth/sign-out", { cookie: officer, body: {} })).status, 200);
+    assert.equal((await api("/audit-events", officer)).status, 401);
+    assert.equal((await request("/api/workspace/audit-events")).status, 401);
+    const signedInAgain = await signIn(officerEmail, newPassword, "192.0.2.43");
+    const freshOfficer = signedInAgain.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    assert.equal(signedInAgain.status, 200);
+    assert.equal((await api("/audit-events", freshOfficer)).status, 403);
+    for (const invalid of ["category=unknown", "requestId=invalid", "before=18446744073709551616", "from=2026-02-30", "from=2026-03-01&to=2026-02-01"]) {
+        assert.equal((await api("/audit-events?" + invalid, admin)).status, 400);
+    }
+
+    const accessLog = await api("/audit-events?category=access", admin);
+    assert.equal(accessLog.status, 200);
+    assert.equal(accessLog.headers.get("cache-control"), "no-store");
+    const { items: accessEvents }: AuditPage = await accessLog.json();
+    assert.deepEqual(
+        accessEvents.filter(event => event.requestId === approvalRequestId).map(event => event.action),
+        ["access.invitation", "access.approved"],
+    );
+    const { items: approvalEvents }: AuditPage = await (await api("/audit-events?requestId=" + approvalRequestId, admin)).json();
+    assert.deepEqual(approvalEvents.map(event => event.action), ["access.invitation", "access.approved"]);
+    assert.ok(accessEvents.some(event =>
+        event.action === "access.admin_denied" && event.actorEmail === officerEmail &&
+        event.targetId === "/audit-events" && event.outcome === "denied",
+    ));
+    const { items: authEvents }: AuditPage = await (await api("/audit-events?category=auth", admin)).json();
+    for (const action of ["auth.password_set", "auth.sign_in", "auth.session_ended"]) {
+        assert.ok(authEvents.some(event => event.action === action && event.actorEmail === officerEmail), action);
+    }
+    assert.ok(authEvents.some(event =>
+        event.action === "auth.sign_in" && event.outcome === "denied" &&
+        event.details.reason === "invalid_credentials" && event.actorType === "anonymous" && event.targetId === officerEmail,
+    ));
+    const { items: taskEvents }: AuditPage = await (await api("/audit-events?category=tasks&outcome=success&actor=OFFICER%40EXAMPLE.TEST", admin)).json();
+    for (const action of ["tasks.created", "tasks.status_changed", "tasks.notes_changed"]) {
+        assert.ok(taskEvents.some(event => event.action === action && event.actorEmail === officerEmail && event.targetId === String(task.id)), action);
+    }
+    assert.ok(taskEvents.every(event => /^\d+$/.test(event.id) && event.actorRole === "operator"));
+    const { items: reportEvents }: AuditPage = await (await api("/audit-events?category=reports", admin)).json();
+    assert.ok(reportEvents.some(event => event.action === "reports.queued" && event.actorService === "report-worker"));
+    assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "uncertain"));
+    assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "success" && event.actorEmail === officerEmail));
+    const [workerSuccess, workerStart] = reportEvents.filter(event =>
+        event.targetId === workerReport.date + " night" && event.action === "reports.delivery" && event.actorService === "report-worker",
+    );
+    assert.equal(workerSuccess?.outcome, "success");
+    assert.equal(workerStart?.outcome, "started");
+    assert.equal(workerSuccess.requestId, workerStart.requestId);
+    const { items: settingsEvents }: AuditPage = await (await api("/audit-events?category=settings", admin)).json();
+    assert.ok(settingsEvents.some(event => event.details.automatic === true && event.actorEmail === adminEmail));
+    const payload = JSON.stringify([accessEvents, authEvents, taskEvents, reportEvents, settingsEvents]);
+    for (const privateValue of [note, password, newPassword, secret, freshOfficer, "reports@example.test", "updated@example.test"]) {
+        assert.ok(!payload.includes(privateValue));
+    }
+    const { items: viewEvents }: AuditPage = await (await api("/audit-events?category=audit", admin)).json();
+    assert.ok(viewEvents.some(event => event.action === "audit.viewed" && event.actorEmail === adminEmail));
+
+    // Cross a digit boundary above Number.MAX_SAFE_INTEGER to test numeric ordering and lossless cursors.
+    const pageFixtures = Array.from({ length: 56 }, (_, index) => [
+        String(9_999_999_999_999_980n + BigInt(index)),
+        index === 55 ? "2030-01-02 18:00:00.000" : "2030-01-02 17:59:59.999",
+        randomUUID(),
+        String(index + 1),
+    ]);
+    await setup.query(
+        `INSERT INTO audit_events (id, occurred_at, request_id, category, action, outcome, actor_type, target_type, target_id, details)
+         VALUES ${pageFixtures.map(() => "(?, ?, ?, 'templates', 'templates.created', 'success', 'system', 'template', ?, JSON_OBJECT())").join(", ")}`,
+        pageFixtures.flat(),
+    );
+    const dateFilter = "/audit-events?category=templates&from=2030-01-02&to=2030-01-02";
+    const page1: AuditPage = await (await api(dateFilter, admin)).json();
+    assert.equal(page1.items.length, 50);
+    assert.equal(page1.items[0].id, pageFixtures[54][0]);
+    assert.equal(page1.items[0].targetId, "55");
+    assert.equal(page1.items[0].occurredAt, "2030-01-02T17:59:59.999Z");
+    const cursor = page1.nextBefore;
+    assert.ok(cursor);
+    assert.equal(cursor, page1.items.at(-1)?.id);
+    const page2: AuditPage = await (await api(dateFilter + "&before=" + cursor, admin)).json();
+    assert.equal(page2.items.length, 5);
+    assert.equal(page2.nextBefore, null);
+    assert.deepEqual(
+        [...page1.items, ...page2.items].map(event => event.id),
+        pageFixtures.slice(0, 55).reverse().map(([id]) => id),
+    );
+
+    await setup.query("RENAME TABLE audit_events TO audit_events_unavailable");
+    try {
+        const failed = await api("/tasks", freshOfficer, { name: "Must roll back without audit" });
+        assert.equal(failed.status, 500);
+        const [[row]] = await setup.execute<mysql.RowDataPacket[]>(
+            "SELECT COUNT(*) AS taskCount FROM shift_tasks WHERE name = ?", ["Must roll back without audit"],
+        );
+        assert.equal(row.taskCount, 0);
+    } finally {
+        await setup.query("RENAME TABLE audit_events_unavailable TO audit_events");
+    }
+
     const browserSignIn = await request("/api/auth/sign-in/email", {
         body: { email: officerEmail, password: newPassword, rememberMe: false },
         ip: "192.0.2.42",
@@ -261,9 +374,10 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal(Object.hasOwn(initial, "sessionId"), false);
     assert.ok(Date.parse(authSession.session.expiresAt) - Date.now() <= 900_000);
 
+    const now = Date.now();
     await setup.execute(
-        "UPDATE `session` SET updatedAt = UTC_TIMESTAMP(3) - INTERVAL 2 MINUTE, expiresAt = UTC_TIMESTAMP(3) + INTERVAL 13 MINUTE WHERE id = ?",
-        [sessionId],
+        "UPDATE `session` SET updatedAt = ?, expiresAt = ? WHERE id = ?",
+        [new Date(now - 120_000).toISOString().slice(0, -1), new Date(now + 780_000).toISOString().slice(0, -1), sessionId],
     );
     const before = await (await api("/session", idleCookie)).json();
     assert.ok(before.remainingMs >= 770_000 && before.remainingMs <= 780_000);
@@ -288,5 +402,5 @@ test("invitation-only access, account throttling, workspace writes and report de
     assert.equal(await (await request("/api/auth/get-session", { cookie: idleCookie })).json(), null);
 
     await setup.execute("UPDATE `session` SET updatedAt = UTC_TIMESTAMP(3) - INTERVAL 16 MINUTE WHERE userId = (SELECT id FROM `user` WHERE email = ?)", [officerEmail]);
-    assert.equal((await api("/session", officer)).status, 401, "An older session with a later expiry still has a 15-minute idle limit");
+    assert.equal((await api("/session", freshOfficer)).status, 401, "An older session with a later expiry still has a 15-minute idle limit");
 });

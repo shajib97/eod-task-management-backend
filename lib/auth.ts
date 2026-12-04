@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
+import { appendObservedAuditEvent } from "./audit";
+import { auditAccountEvent } from "./auth-audit";
 import { sendEmail } from "./mailer";
 import { db } from "./db";
 import { getApprovedAccess } from "./access-list";
@@ -67,6 +69,16 @@ export const auth = betterAuth({
                     const expiresAt = new Date(session.updatedAt.getTime() + sessionIdleSeconds * 1000);
                     return { data: { ...session, expiresAt } };
                 },
+                async after(session) {
+                    await auditAccountEvent("auth.sign_in", session.userId);
+                },
+            },
+            delete: {
+                async after(session, context) {
+                    const reason = context?.path === "/sign-out" ? "user_sign_out"
+                        : context?.path === "/reset-password" ? "password_reset" : "expired_or_revoked";
+                    await auditAccountEvent("auth.session_ended", session.userId, reason);
+                },
             },
         },
     },
@@ -91,7 +103,25 @@ export const auth = betterAuth({
             const approved = await getApprovedAccess(context.body.email);
             if (!approved) return;
             if (!await consumeAuthQuota("signin-source", JSON.stringify([approved.email, ip]), 10, fifteenMinutes)) {
+                await appendObservedAuditEvent({
+                    action: "auth.sign_in", actor: { type: "anonymous" }, outcome: "denied",
+                    target: { type: "account", id: approved.email }, details: { reason: "source_rate_limit" },
+                });
                 throw new APIError("TOO_MANY_REQUESTS", { message: "Too many sign-in attempts. Try again later." });
+            }
+        }),
+        after: createAuthMiddleware(async context => {
+            const result = context.context.returned;
+            if (context.path !== "/sign-in/email" || !(result instanceof APIError) ||
+                ![401, 403].includes(result.statusCode) || typeof context.body?.email !== "string") return;
+
+            const approved = await getApprovedAccess(context.body.email);
+            if (approved) {
+                await appendObservedAuditEvent({
+                    action: "auth.sign_in", actor: { type: "anonymous" }, outcome: "denied",
+                    target: { type: "account", id: approved.email },
+                    details: { reason: result.statusCode === 403 ? "verification_required" : "invalid_credentials" },
+                });
             }
         }),
     },
@@ -119,6 +149,7 @@ export const auth = betterAuth({
                 const context = await auth.$context;
                 await context.internalAdapter.updateUser(user.id, { emailVerified: true });
             }
+            await auditAccountEvent(user.emailVerified ? "auth.password_reset" : "auth.password_set", user.id);
         },
     },
 });

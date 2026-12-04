@@ -1,5 +1,6 @@
 import { fromNodeHeaders } from "better-auth/node";
 import type { Request } from "express";
+import { appendObservedAuditEvent, auditUser } from "./audit";
 import { auth } from "./auth";
 import { getApprovedAccess } from "./access-list";
 import { sessionIdleDeadline } from "./session-idle";
@@ -42,6 +43,10 @@ export async function requireOperator(request: Request): Promise<OperatorAccess>
 export async function requireAdmin(request: Request): Promise<OperatorAccess> {
     const access = await requireOperator(request);
     if (access.role !== "admin") {
+        await appendObservedAuditEvent({
+            action: "access.admin_denied", actor: auditUser(access), outcome: "denied",
+            target: { type: "route", id: request.path },
+        });
         throw new RequestError(403, "Administrator access is required.", "ADMIN_REQUIRED");
     }
     return access;

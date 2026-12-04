@@ -1,10 +1,12 @@
 import type { OperatorAccess } from "../lib/permissions";
 import { RequestError } from "../lib/request-error";
-import type { RowDataPacket } from "mysql2/promise";
+import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { getCurrentShiftKey } from "../lib/current-shift";
 import { db } from "../lib/db";
+import { appendAuditEvent, auditUser } from "../lib/audit";
+import { inTransaction } from "../lib/transaction";
 
-export async function addTask(formData: { get(key: string): unknown }) {
+export async function addTask(formData: { get(key: string): unknown }, access: OperatorAccess) {
     const value = formData.get("name");
     if (typeof value !== "string") return { status: "invalid" } as const;
 
@@ -13,10 +15,17 @@ export async function addTask(formData: { get(key: string): unknown }) {
 
     const shift = getCurrentShiftKey();
 
-    await db.execute(
-        "INSERT INTO shift_tasks (name, shift_date, shift_name) VALUES (?, ?, ?)",
-        [name, shift.date, shift.name],
-    );
+    await inTransaction(async connection => {
+        const [result] = await connection.execute<ResultSetHeader>(
+            "INSERT INTO shift_tasks (name, shift_date, shift_name) VALUES (?, ?, ?)",
+            [name, shift.date, shift.name],
+        );
+        await appendAuditEvent(connection, {
+            action: "tasks.created", actor: auditUser(access),
+            target: { type: "task", id: result.insertId },
+            details: { shiftDate: shift.date, shift: shift.name },
+        });
+    });
 }
 
 export async function updateTaskStatus(formData: { get(key: string): unknown }, access: OperatorAccess) {
@@ -101,6 +110,10 @@ export async function updateTaskStatus(formData: { get(key: string): unknown }, 
                     access.user.id,
                 ]
             );
+            await appendAuditEvent(connection, {
+                action: "tasks.status_changed", actor: auditUser(access), target: { type: "task", id },
+                details: { from: task.status, to: status, shiftDate: shift.date, shift: shift.name },
+            });
         }
 
         await connection.commit();
@@ -112,39 +125,28 @@ export async function updateTaskStatus(formData: { get(key: string): unknown }, 
     }
 }
 
-export async function generateShiftChecklist() {
+export async function generateShiftChecklist(_fields: { get(key: string): unknown }, access: OperatorAccess) {
     const shift = getCurrentShiftKey();
 
-    await db.execute(
-        `INSERT INTO shift_tasks (
-       name,
-       template_id,
-       shift_date,
-       shift_name,
-       origin_shift_date,
-       origin_shift_name
-     )
-     SELECT
-       t.name,
-       t.id,
-       ?,
-       ?,
-       ?,
-       ?
-     FROM task_templates AS t
-     WHERE t.shift_name = ? AND t.is_active = 1
-     ON DUPLICATE KEY UPDATE id = shift_tasks.id`,
-        [
-            shift.date,
-            shift.name,
-            shift.date,
-            shift.name,
-            shift.name,
-        ],
-    );
+    await inTransaction(async connection => {
+        await connection.execute(
+            `INSERT INTO shift_tasks (
+                name, template_id, shift_date, shift_name, origin_shift_date, origin_shift_name
+             )
+             SELECT t.name, t.id, ?, ?, ?, ?
+             FROM task_templates AS t
+             WHERE t.shift_name = ? AND t.is_active = 1
+             ON DUPLICATE KEY UPDATE id = shift_tasks.id`,
+            [shift.date, shift.name, shift.date, shift.name, shift.name],
+        );
+        await appendAuditEvent(connection, {
+            action: "tasks.checklist_generated", actor: auditUser(access),
+            target: { type: "shift", id: `${shift.date} ${shift.name}` },
+        });
+    });
 }
 
-export async function updateTaskNotes(formData: { get(key: string): unknown }) {
+export async function updateTaskNotes(formData: { get(key: string): unknown }, access: OperatorAccess) {
     const rawId = formData.get("id");
     const rawNotes = formData.get("notes");
     const originalNotes = formData.get("originalNotes");
@@ -215,12 +217,13 @@ export async function updateTaskNotes(formData: { get(key: string): unknown }) {
             };
         }
 
-        await connection.execute(
-            `UPDATE shift_tasks
-             SET notes = ?
-             WHERE id = ?`,
-            [notes || null, id]
-        );
+        if ((task.notes ?? "") !== notes) {
+            await connection.execute("UPDATE shift_tasks SET notes = ? WHERE id = ?", [notes || null, id]);
+            await appendAuditEvent(connection, {
+                action: "tasks.notes_changed", actor: auditUser(access), target: { type: "task", id },
+                details: { hadNotes: Boolean(task.notes), hasNotes: Boolean(notes), shiftDate: shift.date, shift: shift.name },
+            });
+        }
 
         await connection.commit();
     } catch (error) {

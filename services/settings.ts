@@ -1,6 +1,14 @@
-import { db } from "../lib/db";
+import type { RowDataPacket } from "mysql2/promise";
+import { appendAuditEvent, auditUser } from "../lib/audit";
+import type { OperatorAccess } from "../lib/permissions";
+import { inTransaction } from "../lib/transaction";
 
-export async function saveEmailReportSettings(formData: { get(key: string): unknown }) {
+interface SettingsRow extends RowDataPacket {
+    enabled: number;
+    recipient_emails: string;
+}
+
+export async function saveEmailReportSettings(formData: { get(key: string): unknown }, access: OperatorAccess) {
     const rawRecipients = formData.get("recipientEmails");
     const rawEnabled = formData.get("automaticReports");
     if (rawEnabled !== null && rawEnabled !== "on" && rawEnabled !== "off") {
@@ -38,18 +46,27 @@ export async function saveEmailReportSettings(formData: { get(key: string): unkn
         return { status: "invalid" } as const;
     }
 
-    await db.execute(
-        `INSERT INTO email_report_settings (
-            id,
-            enabled,
-            recipient_emails
-         )
-         VALUES (1, COALESCE(?, FALSE), ?)
-         ON DUPLICATE KEY UPDATE
-            enabled = COALESCE(?, enabled),
-            recipient_emails = VALUES(recipient_emails)`,
-        [enabled, recipients.join(", "), enabled],
-    );
+    await inTransaction(async connection => {
+        const [[previous]] = await connection.execute<SettingsRow[]>(
+            "SELECT enabled, recipient_emails FROM email_report_settings WHERE id = 1 FOR UPDATE",
+        );
+        const previousEnabled = Boolean(previous?.enabled);
+        const nextEnabled = enabled ?? previousEnabled;
+        const nextRecipients = recipients.join(", ");
+        const recipientsChanged = (previous?.recipient_emails ?? "") !== nextRecipients;
+        if (!recipientsChanged && previousEnabled === nextEnabled) return;
+
+        await connection.execute(
+            `INSERT INTO email_report_settings (id, enabled, recipient_emails) VALUES (1, ?, ?)
+             ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), recipient_emails = VALUES(recipient_emails)`,
+            [nextEnabled, nextRecipients],
+        );
+        await appendAuditEvent(connection, {
+            action: "settings.report_email_changed", actor: auditUser(access),
+            target: { type: "settings", id: "report_email" },
+            details: { previousAutomatic: previousEnabled, automatic: nextEnabled, recipientsChanged, recipientCount: recipients.length },
+        });
+    });
 
     return { status: "saved" } as const;
 }

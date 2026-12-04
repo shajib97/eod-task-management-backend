@@ -1,4 +1,6 @@
 import type { RowDataPacket } from "mysql2/promise";
+import { appendAuditEvent } from "./audit";
+import { inTransaction } from "./transaction";
 import { db } from "./db";
 import { withShiftReportLock } from "./shift-report-lock";
 import type { ShiftKey } from "./current-shift";
@@ -99,7 +101,7 @@ export async function queueShiftReport(
 
     const connection = await db.getConnection();
     try {
-        const queued = await withShiftReportLock(connection, shift, async () => {
+        const queued = await withShiftReportLock(connection, shift, () => inTransaction(async () => {
             const [existing] = await connection.execute<RowDataPacket[]>(
                 "SELECT id FROM shift_report_deliveries WHERE shift_date = ? AND shift_name = ?",
                 [shift.date, shift.name],
@@ -113,8 +115,13 @@ export async function queueShiftReport(
                  VALUES (?, ?, ?, ?, ?)`,
                 [shift.date, shift.name, recipients.join(", "), subject, lines.join("\n")],
             );
+            await appendAuditEvent(connection, {
+                action: "reports.queued", actor: { type: "system", service: "report-worker" },
+                target: { type: "report", id: `${shift.date} ${shift.name}` },
+                details: { recipientCount: recipients.length },
+            });
             return true;
-        });
+        }, connection));
         return { queued: queued ?? false };
     } finally {
         connection.release();
