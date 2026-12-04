@@ -4,12 +4,14 @@ interface MailMessage {
     recipients: string[];
     subject: string;
     body: string;
+    attachments?: { filename: string; contentType: string; content: Buffer }[];
 }
 
 export async function sendEmail({
     recipients,
     subject,
     body,
+    attachments,
 }: MailMessage) {
     const user = process.env.SMTP_USER;
     const password = process.env.SMTP_PASSWORD;
@@ -45,6 +47,7 @@ export async function sendEmail({
             to: recipients,
             subject,
             text: body,
+            attachments,
         });
 
         return {

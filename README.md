@@ -13,7 +13,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Current shift and sync | `GET /api/workspace/shifts/current`, `POST /api/workspace/shifts/sync` | Operator or admin |
 | Tasks, checklists, statuses, and notes | `GET /api/workspace/tasks`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes}` | Operator or admin |
 | History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
-| Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/delivery`, `POST /api/workspace/reports/send` | Operator or admin |
+| Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/{delivery,snapshot,file}`, `POST /api/workspace/reports/send` | Operator or admin |
 | Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
 | Task templates | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name}` | Admin |
 | Report recipients | `GET` and `POST /api/workspace/settings/email` | Admin |
@@ -44,7 +44,7 @@ Use `npm start` to run the service without watch mode and `npm run typecheck` to
 
 ## MySQL setup and upgrade
 
-For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), and [003-audit-events.sql](schema/003-audit-events.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
+For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), [003-audit-events.sql](schema/003-audit-events.sql), and [004-report-attachments.sql](schema/004-report-attachments.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
 
 ```powershell
 npm run invite:user -- admin@example.com
@@ -53,6 +53,15 @@ npm run invite:user -- admin@example.com
 The command only sends to actively approved addresses that need to set a password.
 
 For an existing installation, apply the pending migrations in order with a schema administrator or migration account before starting the updated backend and workers. Migration `002` adds shared rate limits and needs SELECT, INSERT, UPDATE, and DELETE on `auth_rate_limit`. Migration `003` adds `audit_events` and needs SELECT and INSERT on that table. New connections set their SQL session time zone to UTC. The UI displays Dhaka time.
+
+Migration `004` adds the structured report snapshot and delivery format to `shift_report_deliveries`. The existing table-level permissions, recipients, SMTP credentials, and schedule are used as before. If the runtime role uses column-level grants, include the two new columns in its report-table grants.
+
+## Report files
+
+- Signed-in operators and admins can preview and download PDF and Excel files from Reports. The PDF opens in the browser's PDF viewer. The Excel preview shows the worksheet data in the app, and the download is an actual `.xlsx` file.
+- Manual sends attach the selected format and record the authenticated sender. Automatic emails attach a PDF. A shift can still be emailed only once after it ends. Existing queued snapshots keep their original recipients and data.
+- Existing plain-text snapshots can be exported in either format with their saved text intact. New snapshots store structured task data for the worksheet. Files are generated from the saved snapshot after queueing or sending, with a 10 MB limit per file.
+- The file endpoint accepts `date`, `shift`, `format` (`pdf` or `xlsx`), and optional `view=inline` for PDF. The frontend includes the snapshot `revision` when opening files or sending to prevent a changed draft from being sent without review. PDFs embed the full static Noto Sans Bengali font from release 3.011 for Bangla and Latin text. [Font release](https://github.com/notofonts/bengali/releases/tag/NotoSansBengali-v3.011) · [Font license](assets/fonts/OFL-NotoSansBengali.txt)
 
 ## Audit log
 

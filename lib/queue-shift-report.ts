@@ -5,6 +5,7 @@ import { db } from "./db";
 import { withShiftReportLock } from "./shift-report-lock";
 import type { ShiftKey } from "./current-shift";
 import type { ShiftReportTask } from "./shift-report-data";
+import { reportSubject, reportText } from "./report-snapshot";
 
 interface EmailSettingsRow extends RowDataPacket {
     enabled: number;
@@ -38,67 +39,6 @@ export async function queueShiftReport(
         throw new Error("Email reports are enabled without recipients.");
     }
 
-    const completed = tasks.filter(
-        (task) => task.reportStatus === "Completed",
-    ).length;
-
-    const pending = tasks.filter(
-        (task) => task.reportStatus === "Pending",
-    ).length;
-
-    const handedOver = tasks.filter(
-        (task) => task.reportStatus === "Handed over",
-    ).length;
-
-    const shiftLabel =
-        shift.name.charAt(0).toUpperCase() + shift.name.slice(1);
-
-    const subject =
-        `EOD shift report — ${shift.date} — ${shiftLabel}`;
-
-    const lines = [
-        "EOD Task Management — Shift Report",
-        "",
-        `Shift date: ${shift.date}`,
-        `Shift: ${shiftLabel}`,
-        "Time zone: Asia/Dhaka",
-        "",
-        `Total tasks: ${tasks.length}`,
-        `Completed: ${completed}`,
-        `Pending: ${pending}`,
-        `Handed over: ${handedOver}`,
-        "",
-        "Task details",
-        "------------",
-    ];
-
-    if (tasks.length === 0) {
-        lines.push("No tasks recorded for this shift.");
-    }
-
-    for (const task of tasks) {
-        lines.push(
-            "",
-            `${task.name} — ${task.reportStatus}`,
-        );
-
-        if (task.completedAtDhaka) {
-            lines.push(
-                `Completed at: ${task.completedAtDhaka} (Dhaka time)`,
-            );
-        }
-
-        if (task.nextShiftDate && task.nextShiftName) {
-            lines.push(
-                `Handed to: ${task.nextShiftDate} ${task.nextShiftName}`,
-            );
-        }
-
-        if (task.notes) {
-            lines.push(`Remarks: ${task.notes}`);
-        }
-    }
-
     const connection = await db.getConnection();
     try {
         const queued = await withShiftReportLock(connection, shift, () => inTransaction(async () => {
@@ -110,10 +50,10 @@ export async function queueShiftReport(
 
             await connection.execute(
                 `INSERT INTO shift_report_deliveries (
-                    shift_date, shift_name, recipient_emails, report_subject, report_body
+                    shift_date, shift_name, recipient_emails, report_subject, report_body, report_tasks
                  )
-                 VALUES (?, ?, ?, ?, ?)`,
-                [shift.date, shift.name, recipients.join(", "), subject, lines.join("\n")],
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [shift.date, shift.name, recipients.join(", "), reportSubject(shift), reportText(shift, tasks), JSON.stringify(tasks)],
             );
             await appendAuditEvent(connection, {
                 action: "reports.queued", actor: { type: "system", service: "report-worker" },

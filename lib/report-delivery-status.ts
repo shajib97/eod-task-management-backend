@@ -1,6 +1,7 @@
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "./db";
 import type { ShiftKey } from "./current-shift";
+import type { ReportFormat } from "./report-snapshot";
 
 interface ReportDeliveryRow extends RowDataPacket {
     deliveryStatus:
@@ -15,6 +16,7 @@ interface ReportDeliveryRow extends RowDataPacket {
     recipientEmails: string;
     reportSubject: string;
     reportBody: string;
+    attachmentFormat: ReportFormat | null;
 }
 
 export async function getReportDeliveryStatus(shift: ShiftKey) {
@@ -26,6 +28,7 @@ export async function getReportDeliveryStatus(shift: ShiftKey) {
             recipient_emails AS recipientEmails,
             report_subject AS reportSubject,
             report_body AS reportBody,
+            attachment_format AS attachmentFormat,
             DATE_FORMAT(
                 DATE_ADD(requested_at, INTERVAL 6 HOUR),
                 '%d-%m-%Y %h:%i:%s %p'

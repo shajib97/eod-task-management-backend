@@ -5,6 +5,9 @@ import { inTransaction } from "./transaction";
 import { db } from "./db";
 import { sendEmail } from "./mailer";
 import { withShiftReportLock } from "./shift-report-lock";
+import { createReportFile } from "./report-file";
+import { buildReportSnapshot, defaultReportFormat, getSavedReport, reportEmailBody } from "./report-snapshot";
+import { RequestError } from "./request-error";
 
 interface LockRow extends RowDataPacket {
     acquired: number | null;
@@ -14,29 +17,16 @@ interface SettingsRow extends RowDataPacket {
     enabled: number;
 }
 
-interface Candidate extends RowDataPacket, ShiftKey {
-    id: number;
-}
-
-interface DeliveryRow extends RowDataPacket {
-    delivery_status: "Pending" | "Sending" | "Sent" | "Failed" | "Uncertain";
-    recipient_emails: string;
-    report_subject: string;
-    report_body: string;
-}
-
-async function deliverReport(connection: PoolConnection, candidate: Candidate) {
-    const { id } = candidate;
+async function deliverReport(connection: PoolConnection, shift: ShiftKey) {
+    const report = await getSavedReport(shift, connection);
+    if (!report) return;
+    const { id } = report;
     const event = {
         action: "reports.delivery",
         actor: { type: "system", service: "report-worker" },
-        target: { type: "report", id: `${candidate.date} ${candidate.name}` },
+        target: { type: "report", id: `${shift.date} ${shift.name}` },
     } as const;
-    const [[report]] = await connection.execute<DeliveryRow[]>(
-        `SELECT delivery_status, recipient_emails, report_subject, report_body
-         FROM shift_report_deliveries WHERE id = ?`, [id],
-    );
-    if (report?.delivery_status === "Sending") {
+    if (report.delivery_status === "Sending") {
         // The shift lock proves no live sender owns this delivery.
         await inTransaction(async () => {
             await connection.execute(
@@ -45,11 +35,11 @@ async function deliverReport(connection: PoolConnection, candidate: Candidate) {
                      last_error = 'Previous sender stopped before recording its result.'
                  WHERE id = ?`, [id],
             );
-            await appendAuditEvent(connection, { ...event, outcome: "uncertain", details: { mode: "scheduled", state: "Uncertain", reason: "previous_sender_interrupted" } });
+            await appendAuditEvent(connection, { ...event, outcome: "uncertain", details: { mode: "scheduled", format: report.attachment_format, state: "Uncertain", reason: "previous_sender_interrupted" } });
         }, connection);
         return;
     }
-    if (report?.delivery_status !== "Pending") return;
+    if (report.delivery_status !== "Pending") return;
 
     const [[settings]] = await connection.execute<SettingsRow[]>(
         "SELECT enabled FROM email_report_settings WHERE id = 1",
@@ -61,20 +51,40 @@ async function deliverReport(connection: PoolConnection, candidate: Candidate) {
     }
 
     const recipients = report.recipient_emails.split(",").map(email => email.trim()).filter(Boolean);
+    const format = defaultReportFormat;
+    const snapshot = await buildReportSnapshot(shift, report, connection);
+    let attachment;
+    try {
+        attachment = await createReportFile(snapshot, format);
+    } catch (error) {
+        if (!(error instanceof RequestError) || error.status !== 413) throw error;
+        await inTransaction(async () => {
+            await connection.execute(
+                "UPDATE shift_report_deliveries SET delivery_status = 'Failed', last_error = ? WHERE id = ?",
+                ["The PDF exceeds the 10 MB file limit. No email was sent.", id],
+            );
+            await appendAuditEvent(connection, {
+                ...event, outcome: "failure", details: { mode: "scheduled", format, reason: "file_too_large" },
+            });
+        }, connection);
+        console.error(`Report ${id}: PDF exceeds the attachment limit.`);
+        return;
+    }
     await inTransaction(async () => {
         await connection.execute(
             `UPDATE shift_report_deliveries
              SET delivery_status = 'Sending', attempts = attempts + 1,
-                 last_attempt_at = UTC_TIMESTAMP(), last_error = NULL
-             WHERE id = ?`, [id],
+                 last_attempt_at = UTC_TIMESTAMP(), last_error = NULL, attachment_format = ?
+             WHERE id = ?`, [format, id],
         );
-        await appendAuditEvent(connection, { ...event, outcome: "started", details: { mode: "scheduled", recipientCount: recipients.length } });
+        await appendAuditEvent(connection, { ...event, outcome: "started", details: { mode: "scheduled", format, recipientCount: recipients.length } });
     }, connection);
 
     let result;
     try {
         result = await sendEmail({
-            recipients, subject: report.report_subject, body: report.report_body,
+            recipients, subject: snapshot.subject, body: reportEmailBody(shift, format),
+            attachments: [attachment],
         });
     } catch {
         await inTransaction(async () => {
@@ -84,7 +94,7 @@ async function deliverReport(connection: PoolConnection, candidate: Candidate) {
                      last_error = 'SMTP attempt failed; check delivery before retrying.'
                  WHERE id = ?`, [id],
             );
-            await appendAuditEvent(connection, { ...event, outcome: "uncertain", details: { mode: "scheduled", state: "Uncertain", reason: "smtp_failure" } });
+            await appendAuditEvent(connection, { ...event, outcome: "uncertain", details: { mode: "scheduled", format, state: "Uncertain", reason: "smtp_failure" } });
         }, connection);
         console.error(`Report ${id}: delivery uncertain; review required.`);
         return;
@@ -104,7 +114,7 @@ async function deliverReport(connection: PoolConnection, candidate: Candidate) {
                 id,
             ],
         );
-        await appendAuditEvent(connection, { ...event, outcome: fullyAccepted ? "success" : "uncertain", details: { mode: "scheduled", state: fullyAccepted ? "Sent" : "Uncertain" } });
+        await appendAuditEvent(connection, { ...event, outcome: fullyAccepted ? "success" : "uncertain", details: { mode: "scheduled", format, state: fullyAccepted ? "Sent" : "Uncertain" } });
     }, connection);
     console.log(`Report ${id}: ${fullyAccepted ? "SMTP accepted" : "review required"}.`);
 }
@@ -122,8 +132,8 @@ export async function deliverShiftReports() {
             return;
         }
 
-        const [reports] = await connection.execute<Candidate[]>(
-            `SELECT id, DATE_FORMAT(shift_date, '%Y-%m-%d') AS date, shift_name AS name
+        const [reports] = await connection.execute<(RowDataPacket & ShiftKey)[]>(
+            `SELECT DATE_FORMAT(shift_date, '%Y-%m-%d') AS date, shift_name AS name
              FROM shift_report_deliveries
              WHERE delivery_status IN ('Sending', 'Pending')
              ORDER BY (delivery_status = 'Sending') DESC, id

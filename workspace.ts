@@ -4,6 +4,8 @@ import { getEmailReportSettings } from "./lib/email-report-settings";
 import { requireAdmin, requireOperator, type OperatorAccess } from "./lib/permissions";
 import { processShifts } from "./lib/process-shifts";
 import { getReportDeliveryStatus } from "./lib/report-delivery-status";
+import { createReportFile } from "./lib/report-file";
+import { getReportSnapshot, isReportFormat } from "./lib/report-snapshot";
 import { RequestError } from "./lib/request-error";
 import { getShiftReportData } from "./lib/shift-report-data";
 import { getShiftTasks } from "./lib/shift-tasks";
@@ -97,6 +99,27 @@ workspace.get("/recent-activity", read(getRecentTaskActivity));
 workspace.get("/handovers", read(getHandovers));
 workspace.get("/reports", read((request) => getShiftReportData(parseShift(request))));
 workspace.get("/reports/delivery", read((request) => getReportDeliveryStatus(parseShift(request))));
+workspace.get("/reports/snapshot", read(request => getReportSnapshot(parseShift(request))));
+workspace.get("/reports/file", async (request, response) => {
+    await requireOperator(request);
+    const shift = parseShift(request);
+    const { format, view, revision } = request.query;
+    if (!isReportFormat(format) || (view !== undefined && view !== "inline" && view !== "download")) {
+        throw new RequestError(400, "Choose a PDF or Excel report.");
+    }
+    const snapshot = await getReportSnapshot(shift);
+    if (revision !== undefined && revision !== snapshot.revision) {
+        throw new RequestError(409, "This report changed. Refresh the Reports page and open the updated file.");
+    }
+    const file = await createReportFile(snapshot, format);
+    const disposition = format === "pdf" && view === "inline" ? "inline" : "attachment";
+    response.set({
+        "Content-Type": file.contentType,
+        "Content-Disposition": `${disposition}; filename="${file.filename}"`,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Length": String(file.content.length),
+    }).end(file.content);
+});
 workspace.get("/audit-events", read(getAuditEvents, requireAdmin));
 workspace.get("/users", read(getApprovedUsers, requireAdmin));
 workspace.get("/templates", read(getTaskTemplates, requireAdmin));

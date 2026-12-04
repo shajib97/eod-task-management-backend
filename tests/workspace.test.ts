@@ -4,10 +4,17 @@ import { EventEmitter, once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { inflateSync } from "node:zlib";
+import { strFromU8, unzipSync } from "fflate";
 import mysql from "mysql2/promise";
 import nodemailer from "nodemailer";
 
 type AuditPage = Awaited<ReturnType<typeof import("../services/audit-events").getAuditEvents>>;
+type CapturedMail = {
+    text: string;
+    to: string[];
+    attachments?: { filename: string; contentType: string; content: Buffer }[];
+};
 
 test("invitation-only access, account throttling, workspace writes, report delivery and audit logging", {
     skip: !process.env.TEST_DATABASE_URL && "Provide a disposable empty MySQL database",
@@ -20,7 +27,10 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     await setup.query("SET time_zone = '+00:00'");
     const [existing] = await setup.query<mysql.RowDataPacket[]>("SHOW TABLES");
     assert.equal(existing.length, 0, "Use an empty test database.");
-    for (const path of ["better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql", "schema/003-audit-events.sql"]) {
+    for (const path of [
+        "better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql",
+        "schema/003-audit-events.sql", "schema/004-report-attachments.sql",
+    ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
     await setup.query("INSERT INTO allowed_emails (email, role) VALUES ('officer@example.test', 'operator'), ('admin@example.test', 'admin')");
@@ -33,7 +43,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         BETTER_AUTH_URL: origin, BETTER_AUTH_SECRET: "test-only-better-auth-secret-with-at-least-32-bytes",
         AUTH_PROXY_SECRET: secret, SMTP_USER: "sender@example.test", SMTP_PASSWORD: "fixture",
     });
-    const delivered: { text: string; to: string[] }[] = [];
+    const delivered: CapturedMail[] = [];
     const recovery = new EventEmitter();
     const recoveryStarted = once(recovery, "started");
     const releaseRecovery = once(recovery, "release");
@@ -41,7 +51,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     t.after(() => { recovery.emit("release"); });
     t.mock.method(nodemailer, "createTransport", () => ({
         close() {},
-        async sendMail(mail: { text: string; to: string[] }) {
+        async sendMail(mail: CapturedMail) {
             if (mail.to.includes("officer@example.test") && !delivered.some(entry => entry.to.includes("officer@example.test"))) {
                 recovery.emit("started");
                 await releaseRecovery;
@@ -208,6 +218,51 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     }
 
     const report = { date: "2020-01-01", shift: "night" };
+    const reportQuery = new URLSearchParams(report);
+    const notes = "\u09b6\u09bf\u09ab\u099f review & follow-up";
+    const [exportTask] = await setup.execute<mysql.ResultSetHeader>(
+        "INSERT INTO shift_tasks (name, shift_date, shift_name, status, notes) VALUES (?, ?, ?, 'Completed', ?)",
+        ["=1+1", report.date, report.shift, "Original note"],
+    );
+    const oldPreview = await (await api(`/reports/snapshot?${reportQuery}`, officer)).json();
+    await setup.execute("UPDATE shift_tasks SET notes = ? WHERE id = ?", [notes, exportTask.insertId]);
+    const beforeStaleSend = delivered.length;
+    assert.equal((await (await api("/reports/send", officer, {
+        ...report, format: "xlsx", revision: oldPreview.revision,
+    })).json()).status, "changed");
+    assert.equal(delivered.length, beforeStaleSend);
+    assert.equal((await api(`/reports/file?${reportQuery}&format=pdf&revision=${oldPreview.revision}`, officer)).status, 409);
+    assert.equal((await request(`/api/workspace/reports/file?${reportQuery}&format=pdf`)).status, 401);
+    assert.equal((await api(`/reports/file?${reportQuery}&format=csv`, officer)).status, 400);
+    const preview = await (await api(`/reports/snapshot?${reportQuery}`, officer)).json();
+    const pdf = await api(`/reports/file?${reportQuery}&format=pdf&view=inline&revision=${preview.revision}`, officer);
+    assert.equal(pdf.status, 200);
+    assert.equal(pdf.headers.get("content-type"), "application/pdf");
+    assert.equal(pdf.headers.get("cache-control"), "no-store");
+    assert.match(pdf.headers.get("content-disposition") ?? "", /^inline;.*\.pdf"$/);
+    const pdfBytes = Buffer.from(await pdf.arrayBuffer()).toString("latin1");
+    assert.ok(pdfBytes.startsWith("%PDF-"));
+    // The font's PDF character map must contain glyphs for the English heading and Bangla note.
+    const unicodeRef = /\/ToUnicode (\d+) 0 R/.exec(pdfBytes)?.[1];
+    assert.ok(unicodeRef, "The PDF should embed a Unicode text map");
+    const unicodeStream = new RegExp(`\n${unicodeRef} 0 obj\\b[\\s\\S]*?\\bstream\\r?\\n([\\s\\S]*?)\\r?\\nendstream`)
+        .exec(pdfBytes)?.[1];
+    assert.ok(unicodeStream);
+    const mappings = inflateSync(Buffer.from(unicodeStream, "latin1")).toString("ascii");
+    assert.match(mappings, /<0045>\s+<004f>\s+<0044>/i);
+    assert.match(mappings, /<09b6>/i);
+    const excel = await api(`/reports/file?${reportQuery}&format=xlsx&revision=${preview.revision}`, officer);
+    assert.equal(excel.status, 200);
+    assert.match(excel.headers.get("content-disposition") ?? "", /^attachment;.*\.xlsx"$/);
+    const excelCells = (content: Uint8Array) => {
+        const files = unzipSync(content);
+        const sheet = strFromU8(files["xl/worksheets/sheet1.xml"]);
+        assert.ok(!/<f[\s>]/.test(sheet), "Formula-like task names must stay literal");
+        return strFromU8(files["xl/sharedStrings.xml"] ?? files["xl/worksheets/sheet1.xml"]);
+    };
+    const excelText = excelCells(new Uint8Array(await excel.arrayBuffer()));
+    assert.match(excelText, /=1\+1/);
+    assert.ok(excelText.includes(notes.replace("&", "&amp;")));
     const { shiftReportLockName } = await import("../lib/shift-report-lock");
     const shiftLock = shiftReportLockName({ date: report.date, name: "night" });
     const workerLock = "eod_task_management.report_delivery";
@@ -220,12 +275,26 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     }
     await setup.query("SELECT GET_LOCK(?, 0)", [workerLock]);
     try {
-        assert.equal((await (await api("/reports/send", officer, report)).json()).status, "sent");
+        assert.equal((await (await api("/reports/send", officer, {
+            ...report, format: "xlsx", revision: preview.revision,
+        })).json()).status, "sent");
     } finally {
         await setup.query("SELECT RELEASE_LOCK(?)", [workerLock]);
     }
     assert.equal((await (await api("/reports/send", officer, report)).json()).status, "already-sent");
     assert.match(delivered.at(-1)?.text ?? "", /Submitted by: officer@example\.test/);
+    const excelAttachment = delivered.at(-1)?.attachments?.[0];
+    assert.ok(excelAttachment);
+    assert.equal(excelAttachment.filename, "eod-shift-report-2020-01-01-night.xlsx");
+    assert.equal(excelAttachment.contentType, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    assert.equal(excelCells(excelAttachment.content), excelText);
+    assert.ok(!delivered.at(-1)?.text.includes(notes), "The task details belong in the attachment");
+    const sentExcel = await (await api(`/reports/delivery?${reportQuery}`, officer)).json();
+    assert.equal(sentExcel.attachmentFormat, "xlsx");
+    await setup.execute("UPDATE shift_tasks SET notes = 'Updated after sending' WHERE id = ?", [exportTask.insertId]);
+    const saved = await (await api(`/reports/snapshot?${reportQuery}`, officer)).json();
+    assert.equal(saved.revision, preview.revision);
+    assert.equal(saved.tasks[0].notes, notes);
 
     const scheduled = { date: "2020-01-02", name: "night" } as const;
     const { queueShiftReport } = await import("../lib/queue-shift-report");
@@ -255,13 +324,32 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const delivery = await (await api(`/reports/delivery?date=${queued.date}&shift=${queued.name}`, officer)).json();
     assert.equal(delivery.deliveryStatus, "Sent");
     assert.equal(delivery.requestedByEmail, officerEmail);
-    assert.equal(delivery.reportBody, delivered.at(-1)?.text);
+    assert.equal(delivery.attachmentFormat, "pdf");
+    assert.match(delivery.reportBody, /No tasks recorded/);
+    assert.equal(delivered.at(-1)?.attachments?.[0]?.contentType, "application/pdf");
     assert.equal((await (await api("/reports/send", officer, manualQueued)).json()).status, "already-sent");
 
     const workerReport = { date: "2020-01-04", name: "night" } as const;
     assert.equal((await api("/settings/email", admin, { recipientEmails: "updated@example.test", automaticReports: "on" })).status, 200);
     assert.deepEqual(await queueShiftReport(workerReport, []), { queued: true });
     await deliverShiftReports();
+    assert.equal(delivered.at(-1)?.attachments?.[0]?.filename, "eod-shift-report-2020-01-04-night.pdf");
+    assert.deepEqual(delivered.at(-1)?.to, ["updated@example.test"]);
+
+    const legacyReport = { date: "2020-01-05", shift: "night" };
+    const legacyQuery = new URLSearchParams(legacyReport);
+    const legacyText = "Saved before file exports were added.\nHistoric notes.";
+    await setup.execute(
+        `INSERT INTO shift_report_deliveries
+             (shift_date, shift_name, recipient_emails, report_subject, report_body, delivery_status)
+         VALUES (?, ?, ?, 'Legacy report', ?, 'Sent')`,
+        [legacyReport.date, legacyReport.shift, officerEmail, legacyText],
+    );
+    const legacy = await (await api(`/reports/snapshot?${legacyQuery}`, officer)).json();
+    assert.equal(legacy.tasks, null);
+    assert.equal(legacy.legacyText, legacyText);
+    const legacyXlsx = await api(`/reports/file?${legacyQuery}&format=xlsx`, officer);
+    assert.match(excelCells(new Uint8Array(await legacyXlsx.arrayBuffer())), /Historic notes/);
 
     assert.equal((await request("/api/auth/sign-out", { cookie: officer, body: {} })).status, 200);
     assert.equal((await api("/audit-events", officer)).status, 401);
@@ -304,7 +392,8 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const { items: reportEvents }: AuditPage = await (await api("/audit-events?category=reports", admin)).json();
     assert.ok(reportEvents.some(event => event.action === "reports.queued" && event.actorService === "report-worker"));
     assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "uncertain"));
-    assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "success" && event.actorEmail === officerEmail));
+    assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "success" &&
+        event.actorEmail === officerEmail && event.details.format === "xlsx"));
     const [workerSuccess, workerStart] = reportEvents.filter(event =>
         event.targetId === workerReport.date + " night" && event.action === "reports.delivery" && event.actorService === "report-worker",
     );
