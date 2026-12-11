@@ -15,6 +15,7 @@ export async function getTaskTemplates() {
          FROM task_templates
          ORDER BY
              FIELD(shift_name, 'morning', 'evening', 'night'),
+             CASE WHEN shift_name = 'morning' THEN id END,
              name,
              id`
     );
