@@ -30,6 +30,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     for (const path of [
         "better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql",
         "schema/003-audit-events.sql", "schema/004-report-attachments.sql",
+        "schema/005-task-follow-up.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -449,6 +450,93 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     } finally {
         await setup.query("RENAME TABLE audit_events_unavailable TO audit_events");
     }
+
+    assert.equal((await request("/api/workspace/tasks/assignees")).status, 401);
+    const assignees: { id: string; email: string }[] = await (await api("/tasks/assignees", freshOfficer)).json();
+    assert.deepEqual(assignees.map(person => person.email), [adminEmail, officerEmail]);
+    const owner = assignees[0];
+    const pendingAccount = await internalAdapter.findUserByEmail(invitedEmail);
+    assert.ok(pendingAccount);
+
+    assert.equal((await api("/tasks", freshOfficer, { name: "Follow-up verification" })).status, 204);
+    const taskQuery = `date=${shift.date}&shift=${shift.name}`;
+    const list = async () => (await api("/tasks?" + taskQuery, freshOfficer)).json();
+    const followUp = (await list()).find((entry: { name: string }) => entry.name === "Follow-up verification");
+    assert.equal(followUp.followUpRevision, 0);
+    assert.equal(followUp.ownerId, null);
+    const reason = "Private incident description";
+    const ticket = "INC-QA-123";
+    const fields = {
+        id: String(followUp.id), revision: "0", ownerId: owner.id, dueAtDhaka: "2020-01-15T09:48",
+        blocked: "on", blockerReason: reason, blockerTicket: ticket,
+    };
+    const saveFollowUp = async (values: object) => (await api("/tasks/follow-up", freshOfficer, values)).json();
+    assert.equal((await request("/api/workspace/tasks/follow-up", { body: fields })).status, 401);
+    assert.equal((await saveFollowUp({ ...fields, ownerId: pendingAccount.user.id })).success, false);
+    assert.equal((await saveFollowUp({ ...fields, dueAtDhaka: "2026-02-30T11:00" })).success, false);
+    assert.equal((await saveFollowUp({ ...fields, blockerReason: "", blockerTicket: "" })).success, false);
+    assert.equal((await saveFollowUp(fields)).success, true);
+    assert.equal((await saveFollowUp({ ...fields, ownerId: "" })).success, false, "A stale save must not overwrite the owner");
+    const readFollowUp = async () => (await list()).find((entry: { id: number }) => entry.id === followUp.id);
+    const blockedTask = await readFollowUp();
+    assert.equal(blockedTask.status, "Blocked");
+    assert.equal(blockedTask.ownerEmail, adminEmail);
+    assert.equal(blockedTask.dueAtDhaka, fields.dueAtDhaka);
+    assert.equal(blockedTask.isOverdue, 1);
+    assert.equal(blockedTask.blockerReason, reason);
+    assert.equal(blockedTask.blockerTicket, ticket);
+    const [[storedDue]] = await setup.execute<mysql.RowDataPacket[]>(
+        "SELECT DATE_FORMAT(due_at, '%Y-%m-%d %H:%i') AS value FROM shift_tasks WHERE id = ?", [followUp.id],
+    );
+    assert.equal(storedDue.value, "2020-01-15 03:48");
+    const followUpLog: AuditPage = await (await api("/audit-events?category=tasks", admin)).json();
+    const followUpEvent = followUpLog.items.find(event => event.action === "tasks.follow_up_changed" && event.targetId === fields.id);
+    assert.equal(followUpEvent?.details.ownerId, owner.id);
+    assert.equal(followUpEvent?.details.hasBlockerReason, true);
+    assert.ok(!JSON.stringify(followUpEvent).includes(reason));
+    assert.ok(!JSON.stringify(followUpEvent).includes(ticket));
+    assert.ok(followUpLog.items.some(event => event.action === "tasks.status_changed" && event.targetId === fields.id && event.details.to === "Blocked"));
+    const workbook = await api(`/reports/file?${taskQuery}&format=xlsx`, freshOfficer);
+    assert.equal(workbook.status, 200);
+    const workbookText = excelCells(new Uint8Array(await workbook.arrayBuffer()));
+    assert.ok(workbookText.includes(ticket) && workbookText.includes(reason) && workbookText.includes(adminEmail));
+
+    const unblocked = { ...fields, revision: String(blockedTask.followUpRevision), blocked: null };
+    assert.equal((await saveFollowUp(unblocked)).success, true);
+    const pendingTask = await readFollowUp();
+    assert.equal(pendingTask.status, "Pending");
+    assert.equal(pendingTask.blockerTicket, null);
+    assert.equal((await saveFollowUp({ ...fields, revision: String(pendingTask.followUpRevision), blockerReason: "" })).success, true);
+    assert.equal((await api("/tasks/status", freshOfficer, { id: fields.id, status: "Completed" })).status, 204);
+    const completedFollowUp = await readFollowUp();
+    assert.equal(completedFollowUp.status, "Completed");
+    assert.equal(completedFollowUp.isOverdue, 0);
+    assert.equal(completedFollowUp.blockerTicket, null);
+    assert.equal(completedFollowUp.ownerId, owner.id);
+    assert.equal((await saveFollowUp({ ...fields, revision: String(completedFollowUp.followUpRevision) })).success, false);
+    assert.equal((await api("/tasks/status", freshOfficer, { id: fields.id, status: "Pending" })).status, 204);
+    assert.equal((await saveFollowUp({ ...fields, revision: String((await readFollowUp()).followUpRevision) })).success, true);
+
+    const { getNextShiftKey } = await import("../lib/current-shift");
+    const { handOverUnfinishedTasks } = await import("../lib/task-handovers");
+    const nextShift = getNextShiftKey(shift);
+    const connection = await db.getConnection();
+    try {
+        assert.ok(await handOverUnfinishedTasks(connection, shift, nextShift) >= 1);
+    } finally {
+        connection.release();
+    }
+    const received = (await (await api(`/tasks?date=${nextShift.date}&shift=${nextShift.name}`, freshOfficer)).json())
+        .find((entry: { id: number }) => entry.id === followUp.id);
+    assert.equal(received.carriedOver, 1);
+    assert.equal(received.status, "Blocked");
+    assert.equal(received.ownerId, owner.id);
+    assert.equal(received.dueAtDhaka, fields.dueAtDhaka);
+    assert.equal(received.blockerTicket, ticket);
+    const transitions = (await (await api("/task-history", freshOfficer)).json())
+        .filter((entry: { taskId: number }) => entry.taskId === followUp.id)
+        .map((entry: { newStatus: string }) => entry.newStatus);
+    assert.deepEqual(transitions, ["Blocked", "Pending", "Completed", "Blocked", "Pending", "Blocked"]);
 
     const browserSignIn = await request("/api/auth/sign-in/email", {
         body: { email: officerEmail, password: newPassword, rememberMe: false },

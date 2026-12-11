@@ -11,7 +11,7 @@ type AuditAction =
     | "auth.sign_in" | "auth.session_ended" | "auth.password_set" | "auth.password_reset"
     | "access.approved" | "access.activated" | "access.deactivated" | "access.removed"
     | "access.invitation" | "access.admin_denied"
-    | "tasks.created" | "tasks.status_changed" | "tasks.notes_changed" | "tasks.checklist_generated" | "tasks.handed_over"
+    | "tasks.created" | "tasks.status_changed" | "tasks.notes_changed" | "tasks.follow_up_changed" | "tasks.checklist_generated" | "tasks.handed_over"
     | "templates.created" | "templates.renamed" | "templates.status_changed"
     | "reports.queued" | "reports.delivery"
     | "settings.report_email_changed" | "audit.viewed";

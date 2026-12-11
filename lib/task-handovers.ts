@@ -6,11 +6,11 @@ type ShiftKey = {
     name: "morning" | "evening" | "night";
 };
 
-interface PendingTask extends RowDataPacket {
+interface UnfinishedTask extends RowDataPacket {
     id: number;
 }
 
-export async function handOverPendingTasks(connection: PoolConnection, from: ShiftKey, to: ShiftKey) {
+export async function handOverUnfinishedTasks(connection: PoolConnection, from: ShiftKey, to: ShiftKey) {
     if (from.date === to.date && from.name === to.name) {
         throw new Error("Choose a different destination shift.");
     }
@@ -18,10 +18,10 @@ export async function handOverPendingTasks(connection: PoolConnection, from: Shi
     try {
         await connection.beginTransaction();
 
-        const [tasks] = await connection.execute<PendingTask[]>(
+        const [tasks] = await connection.execute<UnfinishedTask[]>(
             `SELECT id
        FROM shift_tasks
-       WHERE shift_date = ? AND shift_name = ? AND status = 'Pending'
+       WHERE shift_date = ? AND shift_name = ? AND status <> 'Completed'
        ORDER BY id
        FOR UPDATE`,
             [from.date, from.name],
@@ -38,7 +38,7 @@ export async function handOverPendingTasks(connection: PoolConnection, from: Shi
 
             await connection.execute(
                 `UPDATE shift_tasks
-         SET shift_date = ?, shift_name = ?
+         SET shift_date = ?, shift_name = ?, follow_up_revision = follow_up_revision + 1
          WHERE id = ?`,
                 [to.date, to.name, task.id],
             );

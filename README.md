@@ -11,7 +11,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Health check | `GET /health` | No session. Checks that Express responds. |
 | Authentication | `/api/auth/*` | Better Auth applies its own session and registration rules. |
 | Current shift and sync | `GET /api/workspace/shifts/current`, `POST /api/workspace/shifts/sync` | Operator or admin |
-| Tasks, checklists, statuses, and notes | `GET /api/workspace/tasks`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes}` | Operator or admin |
+| Tasks, checklists, statuses, notes, and follow-up | `GET /api/workspace/tasks`, `GET /api/workspace/tasks/assignees`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes,follow-up}` | Operator or admin |
 | History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
 | Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/{delivery,snapshot,file}`, `POST /api/workspace/reports/send` | Operator or admin |
 | Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
@@ -44,7 +44,7 @@ Use `npm start` to run the service without watch mode and `npm run typecheck` to
 
 ## MySQL setup and upgrade
 
-For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql), [001-workspace.sql](schema/001-workspace.sql), [002-auth-rate-limit.sql](schema/002-auth-rate-limit.sql), [003-audit-events.sql](schema/003-audit-events.sql), and [004-report-attachments.sql](schema/004-report-attachments.sql), in that order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
+For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql) and the numbered migrations in [schema](schema) in order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
 
 ```powershell
 npm run invite:user -- admin@example.com
@@ -55,6 +55,14 @@ The command only sends to actively approved addresses that need to set a passwor
 For an existing installation, apply the pending migrations in order with a schema administrator or migration account before starting the updated backend and workers. Migration `002` adds shared rate limits and needs SELECT, INSERT, UPDATE, and DELETE on `auth_rate_limit`. Migration `003` adds `audit_events` and needs SELECT and INSERT on that table. New connections set their SQL session time zone to UTC. The UI displays Dhaka time.
 
 Migration `004` adds the structured report snapshot and delivery format to `shift_report_deliveries`. The existing table-level permissions, recipients, SMTP credentials, and schedule are used as before. If the runtime role uses column-level grants, include the two new columns in its report-table grants.
+
+Migration [`005-task-follow-up.sql`](schema/005-task-follow-up.sql) adds task owner, due time, blocker details, and the Blocked status to the task and status history tables. Apply it before restarting the backend and handover worker.
+
+## Task ownership and blockers
+
+- Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
+- Due times use the Dhaka clock on input and display and are stored in UTC. A due task is flagged overdue until completed. Blocking requires a reason or an incident ticket. Unblocking returns the task to Pending.
+- Follow-up edits check a task revision before writing. Blocked tasks move into the next shift with their owner, due time, and blocker intact. Status changes enter Task History. Follow-up changes enter the Audit Log with actor and change metadata.
 
 ## Report files
 

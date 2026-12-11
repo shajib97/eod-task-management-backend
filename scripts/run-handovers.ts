@@ -5,7 +5,7 @@ import {
     type ShiftKey,
 } from "../lib/current-shift";
 import { db } from "../lib/db";
-import { handOverPendingTasks } from "../lib/task-handovers";
+import { handOverUnfinishedTasks } from "../lib/task-handovers";
 
 interface SourceShift extends RowDataPacket {
     date: string;
@@ -39,7 +39,7 @@ async function runHandovers() {
            DATE_FORMAT(shift_date, '%Y-%m-%d') AS date,
            shift_name AS name
          FROM shift_tasks
-         WHERE status = 'Pending'
+         WHERE status <> 'Completed'
            AND (
              shift_date < ?
              OR (
@@ -61,7 +61,7 @@ async function runHandovers() {
             if (!source) break;
 
             const destination = getNextShiftKey(source);
-            const moved = await handOverPendingTasks(lockConnection, source, destination);
+            const moved = await handOverUnfinishedTasks(lockConnection, source, destination);
 
             totalMoved += moved;
 

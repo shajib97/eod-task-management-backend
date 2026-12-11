@@ -1,9 +1,10 @@
 import type { OperatorAccess } from "../lib/permissions";
 import { RequestError } from "../lib/request-error";
-import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
-import { getCurrentShiftKey } from "../lib/current-shift";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { getCurrentShiftKey, type ShiftKey } from "../lib/current-shift";
 import { db } from "../lib/db";
 import { appendAuditEvent, auditUser } from "../lib/audit";
+import type { TaskStatus } from "../lib/shift-tasks";
 import { inTransaction } from "../lib/transaction";
 
 export async function addTask(formData: { get(key: string): unknown }, access: OperatorAccess) {
@@ -28,101 +29,162 @@ export async function addTask(formData: { get(key: string): unknown }, access: O
     });
 }
 
-export async function updateTaskStatus(formData: { get(key: string): unknown }, access: OperatorAccess) {
-    const rawId = formData.get("id");
+type Fields = { get(key: string): unknown };
+
+interface LockedTask extends RowDataPacket {
+    status: TaskStatus;
+    ownerId: string | null;
+    dueAtDhaka: string | null;
+    blockerReason: string | null;
+    blockerTicket: string | null;
+    revision: number;
+}
+
+async function lockCurrentTask(connection: PoolConnection, id: number, shift: ShiftKey) {
+    const [[task]] = await connection.execute<LockedTask[]>(
+        `SELECT status, owner_user_id AS ownerId,
+                DATE_FORMAT(DATE_ADD(due_at, INTERVAL 6 HOUR), '%Y-%m-%dT%H:%i') AS dueAtDhaka,
+                blocker_reason AS blockerReason, blocker_ticket AS blockerTicket,
+                follow_up_revision AS revision
+         FROM shift_tasks
+         WHERE id = ? AND shift_date = ? AND shift_name = ?
+         FOR UPDATE`,
+        [id, shift.date, shift.name],
+    );
+    return task;
+}
+
+function taskId(value: unknown) {
+    return typeof value === "string" && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))
+        ? Number(value)
+        : null;
+}
+
+async function recordStatusChange(
+    connection: PoolConnection, access: OperatorAccess, shift: ShiftKey, id: number, from: TaskStatus, to: TaskStatus,
+) {
+    await connection.execute(
+        `INSERT INTO task_status_history (
+            task_id, previous_status, new_status, shift_date, shift_name, changed_by_user_id
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+        [id, from, to, shift.date, shift.name, access.user.id],
+    );
+    await appendAuditEvent(connection, {
+        action: "tasks.status_changed", actor: auditUser(access), target: { type: "task", id },
+        details: { from, to, shiftDate: shift.date, shift: shift.name },
+    });
+}
+
+export async function updateTaskStatus(formData: Fields, access: OperatorAccess) {
+    const id = taskId(formData.get("id"));
     const status = formData.get("status");
+    if (!id) throw new RequestError(400, "Invalid task ID.");
+    if (status !== "Pending" && status !== "Completed") throw new RequestError(400, "Invalid task status.");
 
-    if (
-        typeof rawId !== "string" ||
-        !/^[1-9]\d*$/.test(rawId)
-    ) {
-        throw new RequestError(400, "Invalid task ID.");
-    }
-
-    const id = Number(rawId);
-
-    if (!Number.isSafeInteger(id)) {
-        throw new RequestError(400, "Invalid task ID.");
-    }
-
-    if (status !== "Pending" && status !== "Completed") {
-        throw new RequestError(400, "Invalid task status.");
-    }
-
-    const connection = await db.getConnection();
-
-    try {
-        await connection.beginTransaction();
-
+    await inTransaction(async connection => {
         const shift = getCurrentShiftKey();
+        const task = await lockCurrentTask(connection, id, shift);
+        if (!task) throw new RequestError(400, "This task is no longer in the current shift. Refresh the page.");
+        if (task.status === status) return;
 
-        const [tasks] = await connection.execute<
-            (RowDataPacket & {
-                status: "Pending" | "Completed";
-            })[]
-        >(
-            `SELECT status
-             FROM shift_tasks
-             WHERE id = ?
-               AND shift_date = ?
-               AND shift_name = ?
-             FOR UPDATE`,
-            [id, shift.date, shift.name]
+        await connection.execute(
+            `UPDATE shift_tasks
+             SET status = ?, completed_at = IF(? = 'Completed', UTC_TIMESTAMP(), NULL),
+                 blocker_reason = NULL, blocker_ticket = NULL, follow_up_revision = follow_up_revision + 1
+             WHERE id = ?`,
+            [status, status, id],
         );
+        await recordStatusChange(connection, access, shift, id, task.status, status);
+    });
+}
 
-        const task = tasks[0];
+function parseDhakaDueTime(value: string) {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) || value < "1000-01-02T00:00") return null;
+    const local = new Date(value + ":00Z");
+    if (!Number.isFinite(local.getTime()) || local.toISOString().slice(0, 16) !== value) return null;
+    return new Date(local.getTime() - 6 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
+}
 
-        if (!task) {
-            throw new RequestError(
-                400,
-                "This task is no longer in the current shift. Refresh the page."
-            );
-        }
+export async function updateTaskFollowUp(formData: Fields, access: OperatorAccess) {
+    const id = taskId(formData.get("id"));
+    const revision = formData.get("revision");
+    const rawOwner = formData.get("ownerId");
+    const dueAtDhaka = formData.get("dueAtDhaka");
+    const blocked = formData.get("blocked");
+    const rawReason = formData.get("blockerReason");
+    const rawTicket = formData.get("blockerTicket");
 
-        if (task.status !== status) {
-            await connection.execute(
-                `UPDATE shift_tasks
-                 SET status = ?,
-                     completed_at = CASE
-                         WHEN ? = 'Completed' THEN UTC_TIMESTAMP()
-                         ELSE NULL
-                     END
-                 WHERE id = ?`,
-                [status, status, id]
-            );
-
-            await connection.execute(
-                `INSERT INTO task_status_history (
-                    task_id,
-                    previous_status,
-                    new_status,
-                    shift_date,
-                    shift_name,
-                    changed_by_user_id
-                 )
-                 VALUES (?, ?, ?, ?, ?, ?)`,
-                [
-                    id,
-                    task.status,
-                    status,
-                    shift.date,
-                    shift.name,
-                    access.user.id,
-                ]
-            );
-            await appendAuditEvent(connection, {
-                action: "tasks.status_changed", actor: auditUser(access), target: { type: "task", id },
-                details: { from: task.status, to: status, shiftDate: shift.date, shift: shift.name },
-            });
-        }
-
-        await connection.commit();
-    } catch (error) {
-        await connection.rollback();
-        throw error;
-    } finally {
-        connection.release();
+    if (!id || typeof revision !== "string" || !/^(0|[1-9]\d{0,9})$/.test(revision) ||
+        typeof rawOwner !== "string" || rawOwner.length > 36 || typeof dueAtDhaka !== "string" ||
+        (blocked !== null && blocked !== "on") || typeof rawReason !== "string" || typeof rawTicket !== "string") {
+        return { success: false, message: "The task details are invalid. Refresh the page and try again." };
     }
+    if (rawReason.length > 500 || rawTicket.length > 120) {
+        return { success: false, message: "Use at most 500 characters for the blocker and 120 for the ticket reference." };
+    }
+
+    const dueAt = dueAtDhaka ? parseDhakaDueTime(dueAtDhaka) : null;
+    if (dueAtDhaka && !dueAt) return { success: false, message: "Choose a valid due date and time in Dhaka." };
+    const ownerId = rawOwner || null;
+    const reason = blocked ? rawReason.trim() || null : null;
+    const ticket = blocked ? rawTicket.trim() || null : null;
+    if (blocked && !reason && !ticket) {
+        return { success: false, message: "Enter a blocker reason or an incident ticket reference." };
+    }
+
+    return inTransaction(async connection => {
+        const shift = getCurrentShiftKey();
+        const task = await lockCurrentTask(connection, id, shift);
+        if (!task || task.revision !== Number(revision)) {
+            return { success: false, message: "This task changed or moved. Copy your changes, then reopen the editor to review the latest details." };
+        }
+        if (blocked && task.status === "Completed") {
+            return { success: false, message: "Reopen this completed task before marking it blocked." };
+        }
+
+        const ownerChanged = ownerId !== task.ownerId;
+        if (ownerId && ownerChanged) {
+            const [[assignee]] = await connection.execute<RowDataPacket[]>(
+                `SELECT u.id
+                 FROM allowed_emails AS a
+                 JOIN \`user\` AS u ON u.email = a.email
+                 WHERE u.id = ? AND a.is_active = 1 AND u.emailVerified = 1
+                 FOR SHARE`,
+                [ownerId],
+            );
+            if (!assignee || assignee.id !== ownerId) {
+                return { success: false, message: "Choose an officer with active workspace access." };
+            }
+        }
+
+        const status = blocked ? "Blocked" : task.status === "Blocked" ? "Pending" : task.status;
+        const dueChanged = (dueAtDhaka || null) !== task.dueAtDhaka;
+        const blockerChanged = reason !== task.blockerReason || ticket !== task.blockerTicket;
+        if (!ownerChanged && !dueChanged && !blockerChanged && status === task.status) {
+            return { success: true, message: "Task details saved." };
+        }
+
+        await connection.execute(
+            `UPDATE shift_tasks
+             SET owner_user_id = ?, due_at = ?, status = ?, blocker_reason = ?, blocker_ticket = ?,
+                 follow_up_revision = follow_up_revision + 1
+             WHERE id = ?`,
+            [ownerId, dueAt, status, reason, ticket, id],
+        );
+        if (status !== task.status) {
+            await recordStatusChange(connection, access, shift, id, task.status, status);
+        }
+        await appendAuditEvent(connection, {
+            action: "tasks.follow_up_changed", actor: auditUser(access), target: { type: "task", id },
+            details: {
+                ownerChanged, previousOwnerId: task.ownerId, ownerId, dueChanged,
+                previousDueAtDhaka: task.dueAtDhaka, dueAtDhaka: dueAtDhaka || null,
+                blockerChanged, hasBlockerReason: Boolean(reason), hasBlockerTicket: Boolean(ticket),
+                shiftDate: shift.date, shift: shift.name,
+            },
+        });
+        return { success: true, message: "Task details saved." };
+    });
 }
 
 export async function generateShiftChecklist(_fields: { get(key: string): unknown }, access: OperatorAccess) {
@@ -147,15 +209,11 @@ export async function generateShiftChecklist(_fields: { get(key: string): unknow
 }
 
 export async function updateTaskNotes(formData: { get(key: string): unknown }, access: OperatorAccess) {
-    const rawId = formData.get("id");
+    const id = taskId(formData.get("id"));
     const rawNotes = formData.get("notes");
     const originalNotes = formData.get("originalNotes");
 
-    if (
-        typeof rawId !== "string" ||
-        !/^[1-9]\d*$/.test(rawId) ||
-        !Number.isSafeInteger(Number(rawId))
-    ) {
+    if (!id) {
         return {
             success: false,
             message: "Invalid task ID.",
@@ -174,7 +232,6 @@ export async function updateTaskNotes(formData: { get(key: string): unknown }, a
         };
     }
 
-    const id = Number(rawId);
     const notes = rawNotes.trim();
     const connection = await db.getConnection();
 

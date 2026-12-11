@@ -37,7 +37,7 @@ async function renderPdf(report: ReportSnapshot) {
     } else {
         const totals = reportSummary(report.tasks);
         pdf.fillColor("#172033").text(
-            `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    Handed over: ${totals.handedOver}`,
+            `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`,
         );
         pdf.moveDown();
         if (!report.tasks.length) pdf.text("No tasks recorded for this shift.");
@@ -51,6 +51,10 @@ async function renderPdf(report: ReportSnapshot) {
                 task.nextShiftDate && task.nextShiftName ? `Handed to: ${reportDestination(task)}` : "",
             ].filter(Boolean);
             pdf.fontSize(10).fillColor("#43526a").text(info.join("  |  "));
+            if (task.ownerEmail) pdf.text(`Owner: ${task.ownerEmail}`);
+            if (task.dueAtDhaka) pdf.text(`Due (Dhaka): ${task.dueAtDhaka.replace("T", " ")}`);
+            if (task.blockerTicket) pdf.text(`Ticket: ${task.blockerTicket}`);
+            if (task.blockerReason) pdf.fillColor("#172033").text(`Blocker: ${task.blockerReason}`, { lineGap: 2 });
             if (task.notes) pdf.fillColor("#172033").text(`Notes: ${task.notes}`, { lineGap: 2 });
             pdf.moveDown(0.6);
         }
@@ -64,25 +68,30 @@ function textCell(value: string, styles: Omit<CellObject, "value" | "type"> = {}
     return { type: String, value, ...styles };
 }
 
-const columns = ["Task ID", "Task", "Status", "Origin", "Completed at (Dhaka)", "Handed to", "Notes"];
+const columns = [
+    { label: "Task ID", width: 10 }, { label: "Task", width: 36 }, { label: "Status", width: 16 },
+    { label: "Origin", width: 17 }, { label: "Completed at (Dhaka)", width: 26 }, { label: "Handed to", width: 23 },
+    { label: "Owner", width: 30 }, { label: "Due (Dhaka)", width: 22 },
+    { label: "Blocker", width: 45 }, { label: "Ticket", width: 22 }, { label: "Notes", width: 64 },
+];
 
 function renderWorkbook(report: ReportSnapshot) {
     const rows: SheetData = [
-        [textCell("EOD Shift Report", { columnSpan: 7, fontWeight: "bold", fontSize: 16, backgroundColor: "#f4d57e", height: 27 })],
-        [textCell(`${report.shift.date}  |  ${report.shift.name} shift  |  Asia/Dhaka`, { columnSpan: 7 })],
+        [textCell("EOD Shift Report", { columnSpan: columns.length, fontWeight: "bold", fontSize: 16, backgroundColor: "#f4d57e", height: 27 })],
+        [textCell(`${report.shift.date}  |  ${report.shift.name} shift  |  Asia/Dhaka`, { columnSpan: columns.length })],
     ];
     if (report.tasks === null) {
-        rows.push([textCell("Saved report text", { columnSpan: 7, fontWeight: "bold" })]);
+        rows.push([textCell("Saved report text", { columnSpan: columns.length, fontWeight: "bold" })]);
         for (const line of (report.legacyText ?? "").split("\n")) {
-            rows.push([textCell(line, { columnSpan: 7, wrap: true })]);
+            rows.push([textCell(line, { columnSpan: columns.length, wrap: true })]);
         }
     } else {
         const totals = reportSummary(report.tasks);
         rows.push(
-            [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    Handed over: ${totals.handedOver}`, { columnSpan: 7 })],
-            columns.map(label => textCell(label, { fontWeight: "bold", backgroundColor: "#e8eef5", height: 20 })),
+            [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`, { columnSpan: columns.length })],
+            columns.map(({ label }) => textCell(label, { fontWeight: "bold", backgroundColor: "#e8eef5", height: 20 })),
         );
-        if (!report.tasks.length) rows.push([textCell("No tasks recorded for this shift.", { columnSpan: 7 })]);
+        if (!report.tasks.length) rows.push([textCell("No tasks recorded for this shift.", { columnSpan: columns.length })]);
         for (const task of report.tasks) {
             rows.push([
                 task.id,
@@ -91,13 +100,17 @@ function renderWorkbook(report: ReportSnapshot) {
                 textCell(task.carriedIn ? "Earlier shift" : "Current shift"),
                 textCell(task.completedAtDhaka ?? ""),
                 textCell(reportDestination(task)),
+                textCell(task.ownerEmail ?? ""),
+                textCell(task.dueAtDhaka?.replace("T", " ") ?? ""),
+                textCell(task.blockerReason ?? "", { wrap: true, alignVertical: "top" }),
+                textCell(task.blockerTicket ?? "", { wrap: true }),
                 textCell(task.notes ?? "", { wrap: true, alignVertical: "top" }),
             ]);
         }
     }
     return writeXlsxFile(rows, {
         sheet: "Shift report",
-        columns: [10, 36, 16, 17, 26, 23, 64].map(width => ({ width })),
+        columns: columns.map(({ width }) => ({ width })),
         stickyRowsCount: report.tasks === null ? 3 : 4,
     }).toBuffer();
 }

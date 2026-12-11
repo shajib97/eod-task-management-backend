@@ -20,6 +20,10 @@ export interface ReportTask {
     completedAtDhaka: string | null;
     nextShiftDate: string | null;
     nextShiftName: ShiftKey["name"] | null;
+    ownerEmail?: string | null;
+    dueAtDhaka?: string | null;
+    blockerReason?: string | null;
+    blockerTicket?: string | null;
 }
 
 interface SavedReport extends RowDataPacket {
@@ -48,6 +52,7 @@ export function reportSummary(tasks: ReportTask[]) {
         total: tasks.length,
         completed: tasks.filter(task => task.reportStatus === "Completed").length,
         pending: tasks.filter(task => task.reportStatus === "Pending").length,
+        blocked: tasks.filter(task => task.reportStatus === "Blocked").length,
         handedOver: tasks.filter(task => task.reportStatus === "Handed over").length,
     };
 }
@@ -59,8 +64,12 @@ export function reportDestination(task: ReportTask) {
 export async function buildReportSnapshot(shift: ShiftKey, saved?: SavedReport, connection: ReportConnection = db) {
     const taskRows = saved ? saved.report_tasks : await getShiftReportData(shift, connection);
     // Project fields in a fixed order so MySQL's JSON key ordering cannot change the revision.
-    const tasks = taskRows?.map(({ id, name, notes, reportStatus, carriedIn, completedAtDhaka, nextShiftDate, nextShiftName }) => ({
-        id, name, notes, reportStatus, carriedIn, completedAtDhaka, nextShiftDate, nextShiftName,
+    const tasks = taskRows?.map(task => ({
+        id: task.id, name: task.name, notes: task.notes, reportStatus: task.reportStatus,
+        carriedIn: task.carriedIn, completedAtDhaka: task.completedAtDhaka,
+        nextShiftDate: task.nextShiftDate, nextShiftName: task.nextShiftName,
+        ownerEmail: task.ownerEmail ?? undefined, dueAtDhaka: task.dueAtDhaka ?? undefined,
+        blockerReason: task.blockerReason ?? undefined, blockerTicket: task.blockerTicket ?? undefined,
     })) ?? null;
     const subject = saved?.report_subject ?? reportSubject(shift);
     const legacyText = tasks === null ? saved?.report_body ?? null : null;
@@ -100,6 +109,7 @@ export function reportText(shift: ShiftKey, tasks: ReportTask[], submittedBy?: s
         `Total tasks: ${summary.total}`,
         `Completed: ${summary.completed}`,
         `Pending: ${summary.pending}`,
+        `Blocked: ${summary.blocked}`,
         `Handed over: ${summary.handedOver}`,
     ];
     if (!tasks.length) lines.push("", "No tasks recorded for this shift.");
@@ -108,6 +118,10 @@ export function reportText(shift: ShiftKey, tasks: ReportTask[], submittedBy?: s
         if (task.completedAtDhaka) lines.push(`Completed: ${task.completedAtDhaka} (Dhaka)`);
         const destination = reportDestination(task);
         if (destination) lines.push(`Handed to: ${destination}`);
+        if (task.ownerEmail) lines.push(`Owner: ${task.ownerEmail}`);
+        if (task.dueAtDhaka) lines.push(`Due (Dhaka): ${task.dueAtDhaka.replace("T", " ")}`);
+        if (task.blockerTicket) lines.push(`Ticket: ${task.blockerTicket}`);
+        if (task.blockerReason) lines.push(`Blocker: ${task.blockerReason}`);
         if (task.notes) lines.push(`Remarks: ${task.notes}`);
     }
     return lines.join("\n");
