@@ -1,6 +1,6 @@
 import type { OperatorAccess } from "../lib/permissions";
 import { RequestError } from "../lib/request-error";
-import type { RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { db } from "../lib/db";
 import { appendAuditEvent, auditUser } from "../lib/audit";
 import { inTransaction } from "../lib/transaction";
@@ -31,6 +31,19 @@ function readEmail(formData: { get(key: string): unknown }) {
     return email;
 }
 
+async function revokeAccountCredentials(connection: PoolConnection, email: string) {
+    const [links] = await connection.execute<ResultSetHeader>(
+        `DELETE v FROM verification v JOIN \`user\` u ON u.id = v.value
+         WHERE u.email = ? AND v.identifier LIKE 'reset-password:%'`,
+        [email],
+    );
+    const [sessions] = await connection.execute<ResultSetHeader>(
+        `DELETE s FROM \`session\` s JOIN \`user\` u ON u.id = s.userId WHERE u.email = ?`,
+        [email],
+    );
+    return { revokedSessions: sessions.affectedRows, revokedPasswordLinks: links.affectedRows };
+}
+
 export async function addApprovedUser(formData: { get(key: string): unknown }, access: OperatorAccess) {
     const email = readEmail(formData);
     const role = formData.get("role");
@@ -41,10 +54,14 @@ export async function addApprovedUser(formData: { get(key: string): unknown }, a
 
     try {
         await inTransaction(async connection => {
-            await connection.execute("INSERT INTO allowed_emails (email, role, is_active) VALUES (?, ?, 1)", [email, role]);
+            await connection.execute(
+                "INSERT INTO allowed_emails (email, role, is_active, sessions_valid_after) VALUES (?, ?, 1, UTC_TIMESTAMP(3))",
+                [email, role],
+            );
+            const revoked = await revokeAccountCredentials(connection, email);
             await appendAuditEvent(connection, {
                 action: "access.approved", actor: auditUser(access), target: { type: "approval", id: email },
-                details: { assignedRole: role },
+                details: { assignedRole: role, ...revoked },
             });
         });
     } catch (error) {
@@ -155,7 +172,7 @@ export async function manageApprovedUser(formData: { get(key: string): unknown }
         } else if (wasActive !== (operation === "activate")) {
             await connection.execute(
                 `UPDATE allowed_emails
-                 SET is_active = ?
+                 SET is_active = ?, sessions_valid_after = UTC_TIMESTAMP(3)
                  WHERE email = ?`,
                 [
                     operation === "activate" ? 1 : 0,
@@ -165,10 +182,11 @@ export async function manageApprovedUser(formData: { get(key: string): unknown }
         }
 
         if (operation === "remove" || wasActive !== (operation === "activate")) {
+            const revoked = await revokeAccountCredentials(connection, target.email);
             await appendAuditEvent(connection, {
                 action: operation === "remove" ? "access.removed" : operation === "activate" ? "access.activated" : "access.deactivated",
                 actor: auditUser(access), target: { type: "approval", id: target.email },
-                details: { assignedRole: target.role, wasActive },
+                details: { assignedRole: target.role, wasActive, ...revoked },
             });
         }
 

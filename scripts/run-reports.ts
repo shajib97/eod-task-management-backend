@@ -6,6 +6,7 @@ import { db } from "../lib/db";
 import { getShiftReportData } from "../lib/shift-report-data";
 import { queueShiftReport } from "../lib/queue-shift-report";
 import { deliverShiftReports } from "../lib/deliver-shift-reports";
+import { RequestError } from "../lib/request-error";
 
 function getPreviousShiftKey(current: ShiftKey): ShiftKey {
     if (current.name === "evening") {
@@ -27,18 +28,17 @@ function getPreviousShiftKey(current: ShiftKey): ShiftKey {
 
 async function main() {
     const shift = getPreviousShiftKey(getCurrentShiftKey());
-    const tasks = await getShiftReportData(shift);
-
     console.log(`Preparing report: ${shift.date} ${shift.name}`);
-    console.log(`Total tasks: ${tasks.length}`);
-
-    const result = await queueShiftReport(shift, tasks);
-
-    console.log(
-        result.queued
-            ? "Report snapshot queued."
-            : "No new snapshot: reports are disabled or it already exists.",
-    );
+    try {
+        const tasks = await getShiftReportData(shift);
+        console.log(`Total tasks: ${tasks.length}`);
+        const result = await queueShiftReport(shift, tasks);
+        console.log(result.queued ? "Report snapshot queued." : "No new snapshot: reports are disabled or it already exists.");
+    } catch (error) {
+        if (!(error instanceof RequestError) || error.code !== "REPORT_INPUT_LIMIT") throw error;
+        console.error(error.message);
+        process.exitCode = 1;
+    }
 
     if (process.argv.includes("--send")) {
         await deliverShiftReports();

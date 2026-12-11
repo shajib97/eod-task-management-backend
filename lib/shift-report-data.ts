@@ -2,6 +2,7 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { db } from "./db";
 import { getShiftEndUtc, type ShiftKey } from "./current-shift";
 import type { TaskStatus } from "./shift-tasks";
+import { maxReportTasks, requireReportInputWithinBudget } from "./report-limits";
 
 export interface ShiftReportTask extends RowDataPacket {
     id: number;
@@ -86,10 +87,11 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
               ))
         ) AS handoverCount
         FROM report_rows r CROSS JOIN requested s
-        ORDER BY r.id
+        ORDER BY r.id LIMIT ?
         `,
-        [shift.date, shift.name, getShiftEndUtc(shift)],
+        [shift.date, shift.name, getShiftEndUtc(shift), maxReportTasks + 1],
     );
 
+    requireReportInputWithinBudget(tasks);
     return tasks;
 }

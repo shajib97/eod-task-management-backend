@@ -52,22 +52,23 @@ async function deliverReport(connection: PoolConnection, shift: ShiftKey) {
 
     const recipients = report.recipient_emails.split(",").map(email => email.trim()).filter(Boolean);
     const format = defaultReportFormat;
-    const snapshot = await buildReportSnapshot(shift, report, connection);
     let attachment;
     try {
+        const snapshot = await buildReportSnapshot(shift, report, connection);
         attachment = await createReportFile(snapshot, format);
     } catch (error) {
+        if (error instanceof RequestError && error.code === "REPORT_BUSY") return;
         if (!(error instanceof RequestError) || error.status !== 413) throw error;
         await inTransaction(async () => {
             await connection.execute(
                 "UPDATE shift_report_deliveries SET delivery_status = 'Failed', last_error = ? WHERE id = ?",
-                ["The PDF exceeds the 10 MB file limit. No email was sent.", id],
+                [error.message, id],
             );
             await appendAuditEvent(connection, {
                 ...event, outcome: "failure", details: { mode: "scheduled", format, reason: "file_too_large" },
             });
         }, connection);
-        console.error(`Report ${id}: PDF exceeds the attachment limit.`);
+        console.error(`Report ${id}: report exceeds the export limit.`);
         return;
     }
     await inTransaction(async () => {
@@ -83,7 +84,7 @@ async function deliverReport(connection: PoolConnection, shift: ShiftKey) {
     let result;
     try {
         result = await sendEmail({
-            recipients, subject: snapshot.subject, body: reportEmailBody(shift, format),
+            recipients, subject: report.report_subject, body: reportEmailBody(shift, format),
             attachments: [attachment],
         });
     } catch {

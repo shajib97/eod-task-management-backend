@@ -1,16 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { betterAuth } from "better-auth";
+import { betterAuth, getCurrentAdapter } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { appendObservedAuditEvent } from "./audit";
 import { auditAccountEvent } from "./auth-audit";
 import { sendEmail } from "./mailer";
 import { db } from "./db";
-import { getApprovedAccess } from "./access-list";
+import { getApprovedAccess, hasApprovedUserId } from "./access-list";
 import { sessionIdleSeconds } from "./session-idle";
 import { consumeAuthQuota } from "./auth-quota";
 
 const fifteenMinutes = 15 * 60_000;
 const oneDay = 24 * 60 * 60_000;
+const resetIdentifierPrefix = "reset-password:";
 
 type PasswordEmailStatus = "sent" | "throttled" | "inactive" | "failed";
 // Better Auth keeps its public response generic even when sending fails.
@@ -38,9 +39,10 @@ async function deliverPasswordEmail({ user, url, token }: PasswordEmail, invitat
     if (invitation) {
         // Better Auth's password-reset endpoint consumes this one-time credential.
         const { internalAdapter } = await auth.$context;
-        await internalAdapter.updateVerificationByIdentifier(`reset-password:${token}`, {
+        const updated = await internalAdapter.updateVerificationByIdentifier(resetIdentifierPrefix + token, {
             expiresAt: new Date(Date.now() + oneDay),
         });
+        if (!updated) return;
     }
 
     const delivery = await sendEmail({
@@ -66,6 +68,9 @@ export const auth = betterAuth({
         session: {
             create: {
                 async before(session) {
+                    if (!await hasApprovedUserId(session.userId)) {
+                        throw new APIError("UNAUTHORIZED", { message: "Invalid email or password." });
+                    }
                     const expiresAt = new Date(session.updatedAt.getTime() + sessionIdleSeconds * 1000);
                     return { data: { ...session, expiresAt } };
                 },
@@ -78,6 +83,35 @@ export const auth = betterAuth({
                     const reason = context?.path === "/sign-out" ? "user_sign_out"
                         : context?.path === "/reset-password" ? "password_reset" : "expired_or_revoked";
                     await auditAccountEvent("auth.session_ended", session.userId, reason);
+                },
+            },
+        },
+        verification: {
+            create: {
+                async before(verification) {
+                    if (verification.identifier.startsWith(resetIdentifierPrefix)
+                        && !await hasApprovedUserId(verification.value)) return false;
+                },
+            },
+            delete: {
+                async before(verification, context) {
+                    if (context?.path !== "/reset-password"
+                        || !verification.identifier.startsWith(resetIdentifierPrefix)
+                        || verification.expiresAt.getTime() <= Date.now()) return;
+                    const token = context.body?.token || context.query?.token;
+                    if (typeof token !== "string" || verification.identifier !== resetIdentifierPrefix + token) {
+                        return false;
+                    }
+                    // Join Better Auth's credential transaction so a failed reset keeps its links.
+                    const adapter = await getCurrentAdapter(context.context.adapter);
+                    await adapter.deleteMany({
+                        model: "verification",
+                        where: [
+                            { field: "value", value: verification.value },
+                            { field: "identifier", operator: "starts_with", value: resetIdentifierPrefix },
+                            { field: "id", operator: "ne", value: verification.id },
+                        ],
+                    });
                 },
             },
         },

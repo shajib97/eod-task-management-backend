@@ -8,6 +8,7 @@ import { inflateSync } from "node:zlib";
 import { strFromU8, unzipSync } from "fflate";
 import mysql from "mysql2/promise";
 import nodemailer from "nodemailer";
+import { maxReportTasks, renderWithReportLimit, requireReportInputWithinBudget } from "../lib/report-limits";
 
 type AuditPage = Awaited<ReturnType<typeof import("../services/audit-events").getAuditEvents>>;
 type CapturedMail = {
@@ -15,6 +16,25 @@ type CapturedMail = {
     to: string[];
     attachments?: { filename: string; contentType: string; content: Buffer }[];
 };
+
+test("report input and simultaneous renders are bounded", async () => {
+    assert.throws(
+        () => requireReportInputWithinBudget(Array.from({ length: maxReportTasks + 1 }, () => ({}))),
+        { code: "REPORT_INPUT_LIMIT" },
+    );
+    const gate = new EventEmitter();
+    const pending = once(gate, "finish");
+    const renders = [renderWithReportLimit(() => pending), renderWithReportLimit(() => pending)];
+    try {
+        await assert.rejects(renderWithReportLimit(async () => {
+            assert.fail("No rendering work should start beyond the concurrency limit");
+        }), { code: "REPORT_BUSY" });
+    } finally {
+        gate.emit("finish");
+        await Promise.all(renders);
+    }
+    assert.equal(await renderWithReportLimit(async () => "available"), "available");
+});
 
 test("invitation-only access, account throttling, workspace writes, report delivery and audit logging", {
     skip: !process.env.TEST_DATABASE_URL && "Provide a disposable empty MySQL database",
@@ -32,7 +52,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "schema/003-audit-events.sql", "schema/004-report-attachments.sql",
         "schema/005-task-follow-up.sql",
         "schema/006-task-timing.sql",
-        "schema/007-checklist-schedules.sql", "schema/008-report-exceptions.sql",
+        "schema/007-checklist-schedules.sql", "schema/008-report-exceptions.sql", "schema/009-session-revocation.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -174,6 +194,11 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     await setup.execute("UPDATE auth_rate_limit SET count = 100 WHERE `key` LIKE 'eod:recovery-email-total:%'");
     assert.deepEqual(await inviteApprovedUser(officerEmail), { invitation: "sent" });
     const officer = await pickUpPasswordLink(officerEmail, officerIp);
+    const [[remainingPasswordLinks]] = await setup.execute<(mysql.RowDataPacket & { total: number })[]>(
+        "SELECT COUNT(*) AS total FROM verification WHERE value = ? AND identifier LIKE 'reset-password:%'",
+        [oldAccount.id],
+    );
+    assert.equal(remainingPasswordLinks.total, 0, "A finished reset must invalidate other issued links");
     assert.equal((await signIn(officerEmail, password, officerIp)).status, 401);
     assert.equal(delivered.filter(mail => mail.to.includes(officerEmail)).length, 2);
 
@@ -374,6 +399,16 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(legacy.legacyText, legacyText);
     const legacyXlsx = await api(`/reports/file?${legacyQuery}&format=xlsx`, officer);
     assert.match(excelCells(new Uint8Array(await legacyXlsx.arrayBuffer())), /Historic notes/);
+    const oversizedReport = { date: "2020-01-06", shift: "night" };
+    await setup.execute(
+        `INSERT INTO shift_report_deliveries
+             (shift_date, shift_name, recipient_emails, report_subject, report_body, delivery_status)
+         VALUES (?, ?, ?, 'Oversized fixture', ?, 'Sent')`,
+        [oversizedReport.date, oversizedReport.shift, officerEmail, "a".repeat(512 * 1024 + 1)],
+    );
+    const oversized = await api(`/reports/file?${new URLSearchParams(oversizedReport)}&format=pdf`, officer);
+    assert.equal(oversized.status, 413);
+    assert.equal((await oversized.json()).code, "REPORT_INPUT_LIMIT");
 
     assert.equal((await request("/api/auth/sign-out", { cookie: officer, body: {} })).status, 200);
     assert.equal((await api("/audit-events", officer)).status, 401);
@@ -730,4 +765,24 @@ test("invitation-only access, account throttling, workspace writes, report deliv
 
     await setup.execute("UPDATE `session` SET updatedAt = UTC_TIMESTAMP(3) - INTERVAL 16 MINUTE WHERE userId = (SELECT id FROM `user` WHERE email = ?)", [officerEmail]);
     assert.equal((await api("/session", freshOfficer)).status, 401, "An older session with a later expiry still has a 15-minute idle limit");
+
+    const beforeDeactivation = await signIn(officerEmail, newPassword, "192.0.2.63");
+    assert.equal(beforeDeactivation.status, 200);
+    const previousCookie = beforeDeactivation.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    assert.equal((await api("/session", previousCookie)).status, 200);
+    const pendingLink = await internalAdapter.createVerificationValue({
+        identifier: "reset-password:deactivationFixture", value: oldAccount.id,
+        expiresAt: new Date(Date.now() + 60_000),
+    });
+    assert.ok(pendingLink);
+    assert.equal((await api("/users/access", admin, { email: officerEmail, operation: "deactivate" })).status, 204);
+    assert.equal(await internalAdapter.findVerificationValue(pendingLink.identifier), null);
+    assert.equal((await api("/session", previousCookie)).status, 401);
+    assert.equal((await signIn(officerEmail, newPassword, "192.0.2.64")).status, 401);
+    assert.equal((await api("/users/access", admin, { email: officerEmail, operation: "activate" })).status, 204);
+    assert.equal((await api("/session", previousCookie)).status, 401);
+    const renewed = await signIn(officerEmail, newPassword, "192.0.2.65");
+    assert.equal(renewed.status, 200);
+    const renewedCookie = renewed.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    assert.equal((await api("/session", renewedCookie)).status, 200);
 });

@@ -165,6 +165,7 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
         });
         return { shift, status: status ?? "busy" };
     } catch (error) {
+        if (error instanceof RequestError && error.code === "REPORT_BUSY") return { shift, status: "busy" };
         if (error instanceof RequestError && error.status === 413) return { shift, status: "too-large" };
         console.error("Manual shift report submission failed:", error instanceof Error ? error.message : error);
         return { shift, status: "failed" };

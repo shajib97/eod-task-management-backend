@@ -32,6 +32,9 @@ export async function requireOperator(request: Request): Promise<OperatorAccess>
     if (!access || (access.role !== "admin" && access.role !== "operator")) {
         throw new RequestError(403, "Your access is inactive or not approved.");
     }
+    if (access.sessionsValidAfter && session.session.createdAt <= access.sessionsValidAfter) {
+        throw new RequestError(401, "Sign in to continue.", "SIGN_IN_REQUIRED");
+    }
 
     const { id, email, name } = session.user;
     return {

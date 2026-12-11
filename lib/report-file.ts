@@ -4,13 +4,14 @@ import PDFDocument from "pdfkit";
 import writeXlsxFile, { type CellObject, type SheetData } from "write-excel-file/node";
 import { reportDestination, reportSummary, type ReportFormat, type ReportSnapshot } from "./report-snapshot";
 import { RequestError } from "./request-error";
+import { renderWithReportLimit } from "./report-limits";
 
 // Use the full static release font. The standard hinted build omits Latin letters and digits.
 const pdfFont = fileURLToPath(new URL("../assets/fonts/NotoSansBengali-Regular.ttf", import.meta.url));
 const attachmentLimit = 10 * 1024 * 1024;
 
 export async function createReportFile(report: ReportSnapshot, format: ReportFormat) {
-    const content = await (format === "pdf" ? renderPdf(report) : renderWorkbook(report));
+    const content = await renderWithReportLimit(() => format === "pdf" ? renderPdf(report) : renderWorkbook(report));
     if (content.length > attachmentLimit) {
         throw new RequestError(413, "This report exceeds the 10 MB file limit.");
     }

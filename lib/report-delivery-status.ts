@@ -2,6 +2,7 @@ import type { RowDataPacket } from "mysql2/promise";
 import { db } from "./db";
 import type { ShiftKey } from "./current-shift";
 import type { ReportFormat } from "./report-snapshot";
+import { maxReportInputBytes } from "./report-limits";
 
 interface ReportDeliveryRow extends RowDataPacket {
     deliveryStatus:
@@ -27,7 +28,7 @@ export async function getReportDeliveryStatus(shift: ShiftKey) {
             u.email AS requestedByEmail,
             recipient_emails AS recipientEmails,
             report_subject AS reportSubject,
-            report_body AS reportBody,
+            IF(OCTET_LENGTH(report_body) <= ?, report_body, '') AS reportBody,
             attachment_format AS attachmentFormat,
             DATE_FORMAT(
                 DATE_ADD(requested_at, INTERVAL 6 HOUR),
@@ -42,7 +43,7 @@ export async function getReportDeliveryStatus(shift: ShiftKey) {
          WHERE shift_date = ?
            AND shift_name = ?
          LIMIT 1`,
-        [shift.date, shift.name],
+        [maxReportInputBytes, shift.date, shift.name],
     );
 
     return rows[0] ?? null;

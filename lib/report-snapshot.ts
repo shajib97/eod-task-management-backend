@@ -3,6 +3,7 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import type { ShiftKey } from "./current-shift";
 import { db } from "./db";
 import { getShiftReportData, type ShiftReportTask } from "./shift-report-data";
+import { maxReportInputBytes, reportInputTooLarge, requireReportInputWithinBudget } from "./report-limits";
 
 export const defaultReportFormat = "pdf" as const;
 export type ReportFormat = "pdf" | "xlsx";
@@ -35,8 +36,9 @@ interface SavedReport extends RowDataPacket {
     delivery_status: "Pending" | "Sending" | "Sent" | "Failed" | "Uncertain";
     recipient_emails: string;
     report_subject: string;
-    report_body: string;
+    report_body: string | null;
     report_tasks: ReportTask[] | null;
+    exceeds_storage_budget: number;
     attachment_format: ReportFormat | null;
 }
 
@@ -44,9 +46,12 @@ type ReportConnection = Pick<PoolConnection, "execute">;
 
 export async function getSavedReport(shift: ShiftKey, connection: ReportConnection = db) {
     const [[report]] = await connection.execute<SavedReport[]>(
-        `SELECT id, delivery_status, recipient_emails, report_subject, report_body, report_tasks, attachment_format
+        `SELECT id, delivery_status, recipient_emails, report_subject, attachment_format,
+                CASE WHEN report_tasks IS NULL AND OCTET_LENGTH(report_body) <= ? THEN report_body END AS report_body,
+                CASE WHEN JSON_STORAGE_SIZE(report_tasks) <= ? THEN report_tasks END AS report_tasks,
+                IF(report_tasks IS NULL, OCTET_LENGTH(report_body) > ?, JSON_STORAGE_SIZE(report_tasks) > ?) AS exceeds_storage_budget
          FROM shift_report_deliveries WHERE shift_date = ? AND shift_name = ?`,
-        [shift.date, shift.name],
+        [maxReportInputBytes, 2 * maxReportInputBytes, maxReportInputBytes, 2 * maxReportInputBytes, shift.date, shift.name],
     );
     return report;
 }
@@ -83,6 +88,7 @@ function reportExceptions(tasks: ReportTask[]) {
 }
 
 export async function buildReportSnapshot(shift: ShiftKey, saved?: SavedReport, connection: ReportConnection = db) {
+    if (saved?.exceeds_storage_budget) throw reportInputTooLarge();
     const taskRows = saved ? saved.report_tasks : await getShiftReportData(shift, connection);
     // Project fields in a fixed order so MySQL's JSON key ordering cannot change the revision.
     const tasks = taskRows?.map(task => ({
@@ -97,6 +103,7 @@ export async function buildReportSnapshot(shift: ShiftKey, saved?: SavedReport, 
     })) ?? null;
     const subject = saved?.report_subject ?? reportSubject(shift);
     const legacyText = tasks === null ? saved?.report_body ?? null : null;
+    requireReportInputWithinBudget(tasks, legacyText);
     const content = { shift: { date: shift.date, name: shift.name }, subject, tasks, legacyText };
     const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
     return { ...content, revision, exceptions: tasks ? reportExceptions(tasks) : [] };

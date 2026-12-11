@@ -62,6 +62,8 @@ Migration [`006-task-timing.sql`](schema/006-task-timing.sql) adds the start tim
 
 Migration [`007-checklist-schedules.sql`](schema/007-checklist-schedules.sql) adds template schedules and the holiday calendar. Grant the runtime account SELECT, INSERT, UPDATE, and DELETE on `checklist_holidays` if it uses table-level grants. Migration [`008-report-exceptions.sql`](schema/008-report-exceptions.sql) adds report context to handovers. Apply both before starting updated API and worker processes.
 
+Migration [`009-session-revocation.sql`](schema/009-session-revocation.sql) records the cutoff for renewed workspace access. Apply it before restarting Express. Existing approvals keep their current session cutoff until an administrator changes access.
+
 ## Task ownership and blockers
 
 - Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
@@ -82,6 +84,7 @@ Migration [`007-checklist-schedules.sql`](schema/007-checklist-schedules.sql) ad
 - Events include a UTC timestamp, actor, action, target, outcome, and request ID. Coverage includes successful sign-ins and known-account sign-in failures, session termination recorded by Better Auth, password changes, access approvals and invitations, restricted-route denials for signed-in operators, task changes and handovers, template changes, report queueing and delivery, email settings, and audit reads. Sign-in failures rejected before the application hooks and silent session expiry are outside that coverage.
 - The admin endpoint returns up to 50 entries in descending event ID order. It accepts `category`, `outcome`, exact actor email in `actor`, `requestId`, and Dhaka calendar dates as `from` and `to` in YYYY-MM-DD format. Both dates are inclusive. Pass the returned `nextBefore` as `before` with the same filters to retrieve the next page.
 - Workspace mutations and report state changes write their events in the same database transaction. Better Auth hooks and completed invitation sends use best-effort audit writes and report failures to the server log. SMTP acceptance records the sending server's response. Delivery events marked uncertain require review.
+- Run [the runtime role SQL](deploy/mysql-runtime-role.sql) as a MySQL administrator. Assign the role to the application account and remove any overlapping direct or inherited grants that permit UPDATE, DELETE, or schema changes on `audit_events`. Use a separate database account for retention. After reconnecting the services, run `npm run verify:db-security` using the runtime connection settings. It checks migration 009 and the audit permissions with read-only statements and query plans.
 - Audit details contain selected IDs, status values, and counts. Keep raw request payloads, passwords, tokens, task notes, email content, and report recipient lists out of events. Actor and approval email addresses are personal data. Protect the database and its backups, limit access, and set a retention schedule based on your organization's requirements.
 - The application appends events and exposes no edit or delete route. For database-level enforcement, use a migration account for schema changes and restrict the runtime role to SELECT and INSERT on `audit_events`. Configure table-specific grants without broader grants that allow changes to audit records. Manage retention with a separate privileged account. Collection starts after rollout and no scheduled purge is configured.
 
@@ -89,6 +92,7 @@ Migration [`007-checklist-schedules.sql`](schema/007-checklist-schedules.sql) ad
 
 - Use SMTP credentials on Express for set-password invitations, password recovery, and report email. An approval in **Users** sends a password link. An administrator can resend it for active accounts that have yet to set a password. The first administrator can use the bootstrap command above. Accounts left unverified by the old sign-up flow can request a new password link from the sign-in page once their email has an active approval. Setting the password from the link confirms ownership and revokes earlier sessions. Review accounts manually verified before this release and ask mailbox owners to reset uncertain credentials.
 - Public recovery and admin invitations each have their own 15-minute cooldown per approved address and allowance of 100 sends per 24-hour window. Public recovery sends email in the background. Recovery links expire after one hour, and invitation links expire after 24 hours. Sign-in retains the per-IP limit and allows up to 10 attempts per approved address and trusted source IP per 15 minutes. These limits use the existing `auth_rate_limit` table.
+- Changing workspace approval removes the account's stored sessions and password links. Renewed access requires a new sign-in or invitation. A successful set-password or reset-password request revokes the account's sessions and remaining password links in the credential transaction.
 - For a public frontend, set `NODE_ENV=production` on the backend and use a shared random `AUTH_PROXY_SECRET` of at least 32 bytes on both servers. Next.js forwards the address supplied by the trusted ingress. Express accepts the forwarded address only with the shared secret. Follow the frontend README to configure the ingress header.
 - Keep Express reachable only from Next.js and authorized internal services. For containers, binding to `0.0.0.0` is for private networking. Avoid publishing the Express port to the internet. Use TLS when traffic crosses an untrusted network.
 - For loopback development with a local `BETTER_AUTH_URL`, the two services can run without the proxy secret. Local browser auth attempts share one rate-limit bucket. Rate limits remain enabled in development.
@@ -104,6 +108,8 @@ npm run jobs:reports -- --send
 ```
 
 The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker take a lock for the individual shift. An operator can manually send a pending report using its saved content and recipients. Stop the old backend and report worker before switching to this locking scheme. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
+
+Each report accepts up to 500 tasks and 512 KiB of input. PDF and Excel files are limited to 10 MiB, with at most two concurrent renders per backend process. If the previous shift exceeds the input budget, the report worker can still deliver other queued reports.
 
 `npm run test:email` sends the existing dummy report to `REPORT_TEST_TO`.
 
