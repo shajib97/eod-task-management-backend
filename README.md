@@ -11,7 +11,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Health check | `GET /health` | No session. Checks that Express responds. |
 | Authentication | `/api/auth/*` | Better Auth applies its own session and registration rules. |
 | Current shift and sync | `GET /api/workspace/shifts/current`, `POST /api/workspace/shifts/sync` | Operator or admin |
-| Tasks, checklists, statuses, notes, and follow-up | `GET /api/workspace/tasks`, `GET /api/workspace/tasks/assignees`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes,follow-up}` | Operator or admin |
+| Tasks, checklists, statuses, notes, follow-up, and removal | `GET /api/workspace/tasks`, `GET /api/workspace/tasks/assignees`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes,follow-up,remove}` | Operator or admin |
 | History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
 | Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/{delivery,snapshot,file}`, `POST /api/workspace/reports/send` | Operator or admin |
 | Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
@@ -64,11 +64,14 @@ Migration [`007-checklist-schedules.sql`](schema/007-checklist-schedules.sql) ad
 
 Migration [`009-session-revocation.sql`](schema/009-session-revocation.sql) records the cutoff for renewed workspace access. Apply it before restarting Express. Existing approvals keep their current session cutoff until an administrator changes access.
 
+Migration [`010-shift-task-removal.sql`](schema/010-shift-task-removal.sql) adds a removal timestamp to shift tasks. Apply it before starting the updated backend and report or handover workers.
+
 ## Task ownership and blockers
 
 - Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
 - Due times use the Dhaka clock on input and display and are stored in UTC. A due task is flagged overdue until completed. Blocking requires a reason or an incident ticket. Unblocking returns a started task to In progress and an unstarted task to Pending.
 - Follow-up edits check a task revision before writing. Blocked tasks move into the next shift with their owner, due time, and blocker intact. Status changes enter Task History. Follow-up changes enter the Audit Log with actor and change metadata.
+- Removing a task excludes it from the current checklist, newly prepared reports for that shift, and future handovers. It preserves the task's history, prior report snapshots, and recurring template. Regenerating the current checklist keeps the task removed.
 - Start task records the first start time and moves the task to In progress. Mark complete records completion after work has started. A task keeps its first start through blockers, handovers, and reopening. Reopening clears the active completion time and leaves previous completions in Task History. The UI and report files display Dhaka time.
 
 ## Report files

@@ -53,6 +53,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "schema/005-task-follow-up.sql",
         "schema/006-task-timing.sql",
         "schema/007-checklist-schedules.sql", "schema/008-report-exceptions.sql", "schema/009-session-revocation.sql",
+        "schema/010-shift-task-removal.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -785,4 +786,48 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(renewed.status, 200);
     const renewedCookie = renewed.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
     assert.equal((await api("/session", renewedCookie)).status, 200);
+
+    const removalShift = await (await api("/shifts/current", renewedCookie)).json();
+    const removalTemplate = "Off-day checklist fixture";
+    assert.equal((await api("/templates", admin, { name: removalTemplate, shift: removalShift.name })).status, 204);
+    assert.equal((await api("/tasks/checklist", renewedCookie, {})).status, 204);
+    const removalQuery = `date=${removalShift.date}&shift=${removalShift.name}`;
+    const findTask = async (url: string) => (await (await api(url, renewedCookie)).json())
+        .find((entry: { name: string }) => entry.name === removalTemplate);
+    const removable = await findTask(`/tasks?${removalQuery}`);
+    assert.ok(removable);
+    assert.ok(await findTask(`/reports?${removalQuery}`));
+    assert.equal((await setStatus(renewedCookie, removable.id, "In progress")).status, 204);
+    const removalFields = { id: String(removable.id) };
+    assert.equal((await api("/tasks/remove", "", removalFields)).status, 401);
+    const removeResponse = await api("/tasks/remove", renewedCookie, removalFields);
+    assert.equal((await removeResponse.json()).success, true);
+    const auditRequest = removeResponse.headers.get("x-request-id");
+    const { items: removalEvents }: AuditPage = await (await api("/audit-events?requestId=" + auditRequest, admin)).json();
+    assert.ok(removalEvents.some(event =>
+        event.action === "tasks.removed" && event.actorEmail === officerEmail && event.targetId === String(removable.id)
+    ));
+    assert.equal((await (await api("/tasks/remove", renewedCookie, removalFields)).json()).success, false);
+    assert.equal((await setStatus(renewedCookie, removable.id, "Completed")).status, 400);
+    assert.equal((await api("/tasks/checklist", renewedCookie, {})).status, 204);
+    assert.equal(await findTask(`/tasks?${removalQuery}`), undefined);
+    assert.equal(await findTask(`/reports?${removalQuery}`), undefined);
+    const retainedHistory = await (await api("/task-history", renewedCookie)).json();
+    assert.ok(retainedHistory.some((entry: { taskId: number }) => entry.taskId === removable.id));
+
+    const removalConnection = await db.getConnection();
+    try {
+        await handOverUnfinishedTasks(removalConnection, removalShift, { date: "2032-03-03", name: "night" });
+        const [[removed]] = await setup.execute<mysql.RowDataPacket[]>(
+            "SELECT DATE_FORMAT(shift_date, '%Y-%m-%d') AS date, removed_at FROM shift_tasks WHERE id = ?",
+            [removable.id],
+        );
+        assert.equal(removed.date, removalShift.date);
+        assert.ok(removed.removed_at);
+        const repeatDate = "2032-03-04";
+        await generateTasksForShift(removalConnection, { date: repeatDate, name: removalShift.name });
+        assert.ok(await findTask(`/tasks?date=${repeatDate}&shift=${removalShift.name}`));
+    } finally {
+        removalConnection.release();
+    }
 });

@@ -51,6 +51,7 @@ export async function getShiftTasks(date: string, shiftName: string) {
          LEFT JOIN \`user\` AS owner ON owner.id = t.owner_user_id
          WHERE t.shift_date = ?
            AND t.shift_name = ?
+           AND t.removed_at IS NULL
          ORDER BY
              CASE WHEN t.shift_name IN ('morning', 'evening') AND t.origin_shift_name = t.shift_name
                        AND t.origin_shift_date = t.shift_date THEN t.template_id END,

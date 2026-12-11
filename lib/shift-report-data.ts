@@ -48,6 +48,7 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
             FROM requested s
             JOIN shift_tasks t ON t.shift_date = s.shift_date AND t.shift_name = s.shift_name
             LEFT JOIN \`user\` AS owner ON owner.id = t.owner_user_id
+            WHERE t.removed_at IS NULL
 
             UNION ALL
 

@@ -23,7 +23,7 @@ export async function handOverUnfinishedTasks(connection: PoolConnection, from: 
         const [tasks] = await connection.execute<UnfinishedTask[]>(
             `SELECT id, status, due_at, owner_user_id, blocker_reason, blocker_ticket
        FROM shift_tasks
-       WHERE shift_date = ? AND shift_name = ? AND status <> 'Completed'
+       WHERE shift_date = ? AND shift_name = ? AND status <> 'Completed' AND removed_at IS NULL
        ORDER BY id
        FOR UPDATE`,
             [from.date, from.name],

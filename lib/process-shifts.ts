@@ -36,7 +36,7 @@ export async function processShifts() {
            DATE_FORMAT(shift_date, '%Y-%m-%d') AS date,
            shift_name AS name
          FROM shift_tasks
-         WHERE status <> 'Completed'
+         WHERE status <> 'Completed' AND removed_at IS NULL
            AND (
              shift_date < ?
              OR (

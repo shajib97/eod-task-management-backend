@@ -13,7 +13,7 @@ import { getChecklistHolidays, getTaskTemplates } from "./lib/task-templates";
 import { sendSelectedShiftReport } from "./services/reports";
 import { recordSessionActivity } from "./services/session-activity";
 import { saveEmailReportSettings } from "./services/settings";
-import { addTask, generateShiftChecklist, updateTaskFollowUp, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
+import { addTask, generateShiftChecklist, removeShiftTask, updateTaskFollowUp, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
 import {
     addTaskTemplate, removeChecklistHoliday, renameTaskTemplate, saveChecklistHoliday, updateTemplateSchedule, updateTemplateStatus,
 } from "./services/task-templates";
@@ -130,6 +130,7 @@ workspace.get("/templates/holidays", read(getChecklistHolidays, requireAdmin));
 workspace.get("/settings/email", read(getEmailReportSettings, requireAdmin));
 
 workspace.post("/tasks", write(addTask));
+workspace.post("/tasks/remove", write(removeShiftTask));
 workspace.post("/tasks/status", write(updateTaskStatus));
 workspace.post("/tasks/follow-up", write(updateTaskFollowUp));
 workspace.post("/tasks/checklist", write(generateShiftChecklist));

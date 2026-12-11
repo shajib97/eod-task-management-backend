@@ -49,7 +49,7 @@ async function lockCurrentTask(connection: PoolConnection, id: number, shift: Sh
                 blocker_reason AS blockerReason, blocker_ticket AS blockerTicket,
                 follow_up_revision AS revision
          FROM shift_tasks
-         WHERE id = ? AND shift_date = ? AND shift_name = ?
+         WHERE id = ? AND shift_date = ? AND shift_name = ? AND removed_at IS NULL
          FOR UPDATE`,
         [id, shift.date, shift.name],
     );
@@ -60,6 +60,25 @@ function taskId(value: unknown) {
     return typeof value === "string" && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))
         ? Number(value)
         : null;
+}
+
+export async function removeShiftTask(formData: Fields, access: OperatorAccess) {
+    const id = taskId(formData.get("id"));
+    if (!id) throw new RequestError(400, "Invalid task ID.");
+
+    return inTransaction(async connection => {
+        const shift = getCurrentShiftKey();
+        const task = await lockCurrentTask(connection, id, shift);
+        if (!task) {
+            return { success: false, message: "This task is no longer available in the current shift." };
+        }
+        await connection.execute("UPDATE shift_tasks SET removed_at = UTC_TIMESTAMP(3) WHERE id = ?", [id]);
+        await appendAuditEvent(connection, {
+            action: "tasks.removed", actor: auditUser(access), target: { type: "task", id },
+            details: { shiftDate: shift.date, shift: shift.name, status: task.status },
+        });
+        return { success: true, message: "Task removed from this shift." };
+    });
 }
 
 async function recordStatusChange(
@@ -253,6 +272,7 @@ export async function updateTaskNotes(formData: { get(key: string): unknown }, a
              WHERE id = ?
                AND shift_date = ?
                AND shift_name = ?
+               AND removed_at IS NULL
              FOR UPDATE`,
             [id, shift.date, shift.name]
         );
