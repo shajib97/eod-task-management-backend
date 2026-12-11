@@ -62,6 +62,12 @@ function taskId(value: unknown) {
         : null;
 }
 
+function taskRevision(value: unknown) {
+    if (typeof value !== "string" || !/^(0|[1-9]\d{0,9})$/.test(value)) return null;
+    const revision = Number(value);
+    return revision <= 0xffff_ffff ? revision : null;
+}
+
 export async function removeShiftTask(formData: Fields, access: OperatorAccess) {
     const id = taskId(formData.get("id"));
     if (!id) throw new RequestError(400, "Invalid task ID.");
@@ -100,15 +106,21 @@ async function recordStatusChange(
 export async function updateTaskStatus(formData: Fields, access: OperatorAccess) {
     const id = taskId(formData.get("id"));
     const status = formData.get("status");
+    const revision = taskRevision(formData.get("revision"));
     if (!id) throw new RequestError(400, "Invalid task ID.");
     if (status !== "Pending" && status !== "In progress" && status !== "Completed") {
         throw new RequestError(400, "Invalid task status.");
+    }
+    if (revision === null) {
+        throw new RequestError(400, "Review the current task details before trying again.", "TASK_REVISION_REQUIRED");
     }
 
     await inTransaction(async connection => {
         const shift = getCurrentShiftKey();
         const task = await lockCurrentTask(connection, id, shift);
-        if (!task) throw new RequestError(400, "This task is no longer in the current shift. Refresh the page.");
+        if (!task || task.revision !== revision) {
+            throw new RequestError(409, "This task changed or moved. Review the latest details before trying again.", "TASK_CHANGED");
+        }
         if (task.status === status) return;
         if (status === "Completed" && !task.hasStarted) {
             throw new RequestError(409, "Start this task before marking it complete.");
@@ -139,14 +151,14 @@ function parseDhakaDueTime(value: string) {
 
 export async function updateTaskFollowUp(formData: Fields, access: OperatorAccess) {
     const id = taskId(formData.get("id"));
-    const revision = formData.get("revision");
+    const revision = taskRevision(formData.get("revision"));
     const rawOwner = formData.get("ownerId");
     const dueAtDhaka = formData.get("dueAtDhaka");
     const blocked = formData.get("blocked");
     const rawReason = formData.get("blockerReason");
     const rawTicket = formData.get("blockerTicket");
 
-    if (!id || typeof revision !== "string" || !/^(0|[1-9]\d{0,9})$/.test(revision) ||
+    if (!id || revision === null ||
         typeof rawOwner !== "string" || rawOwner.length > 36 || typeof dueAtDhaka !== "string" ||
         (blocked !== null && blocked !== "on") || typeof rawReason !== "string" || typeof rawTicket !== "string") {
         return { success: false, message: "The task details are invalid. Refresh the page and try again." };
@@ -167,7 +179,7 @@ export async function updateTaskFollowUp(formData: Fields, access: OperatorAcces
     return inTransaction(async connection => {
         const shift = getCurrentShiftKey();
         const task = await lockCurrentTask(connection, id, shift);
-        if (!task || task.revision !== Number(revision)) {
+        if (!task || task.revision !== revision) {
             return { success: false, message: "This task changed or moved. Copy your changes, then reopen the editor to review the latest details." };
         }
         if (blocked && task.status === "Completed") {

@@ -3,7 +3,7 @@ import { getCurrentShiftKey, type ShiftKey } from "./lib/current-shift";
 import { getEmailReportSettings } from "./lib/email-report-settings";
 import { requireAdmin, requireOperator, type OperatorAccess } from "./lib/permissions";
 import { processShifts } from "./lib/process-shifts";
-import { getReportDeliveryStatus } from "./lib/report-delivery-status";
+import { getPreviousShiftReportStatus, getReportDeliveryStatus } from "./lib/report-delivery-status";
 import { createReportFile } from "./lib/report-file";
 import { getReportSnapshot, isReportFormat } from "./lib/report-snapshot";
 import { RequestError } from "./lib/request-error";
@@ -102,6 +102,7 @@ workspace.get("/recent-activity", read(getRecentTaskActivity));
 workspace.get("/handovers", read(getHandovers));
 workspace.get("/reports", read((request) => getShiftReportData(parseShift(request))));
 workspace.get("/reports/delivery", read((request) => getReportDeliveryStatus(parseShift(request))));
+workspace.get("/reports/previous-delivery", read(request => getPreviousShiftReportStatus(parseShift(request))));
 workspace.get("/reports/snapshot", read(request => getReportSnapshot(parseShift(request))));
 workspace.get("/reports/file", async (request, response) => {
     await requireOperator(request);

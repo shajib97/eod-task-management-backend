@@ -1,16 +1,14 @@
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "./db";
-import type { ShiftKey } from "./current-shift";
+import { getPreviousShiftKey, type ShiftKey } from "./current-shift";
 import type { ReportFormat } from "./report-snapshot";
 import { maxReportInputBytes } from "./report-limits";
 
-interface ReportDeliveryRow extends RowDataPacket {
-    deliveryStatus:
-    | "Pending"
-    | "Sending"
-    | "Sent"
-    | "Failed"
-    | "Uncertain";
+interface DeliveryStatusRow extends RowDataPacket {
+    deliveryStatus: "Pending" | "Sending" | "Sent" | "Failed" | "Uncertain";
+}
+
+interface ReportDeliveryRow extends DeliveryStatusRow {
     requestedByEmail: string | null;
     requestedAtDhaka: string | null;
     sentAtDhaka: string | null;
@@ -21,6 +19,18 @@ interface ReportDeliveryRow extends RowDataPacket {
     reportSubject: string;
     reportBody: string;
     attachmentFormat: ReportFormat | null;
+}
+
+export async function getPreviousShiftReportStatus(current: ShiftKey) {
+    const shift = getPreviousShiftKey(current);
+    const [rows] = await db.execute<DeliveryStatusRow[]>(
+        `SELECT delivery_status AS deliveryStatus
+         FROM shift_report_deliveries
+         WHERE shift_date = ? AND shift_name = ?
+         LIMIT 1`,
+        [shift.date, shift.name],
+    );
+    return { shift, deliveryStatus: rows[0]?.deliveryStatus ?? null };
 }
 
 export async function getReportDeliveryStatus(shift: ShiftKey) {

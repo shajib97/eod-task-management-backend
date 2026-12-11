@@ -52,13 +52,18 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
 
             UNION ALL
 
-            SELECT t.id, t.name, t.notes, 'Handed over' AS reportStatus,
+            SELECT t.id, t.name, outgoing.notes_at_transfer AS notes, 'Handed over' AS reportStatus,
                    EXISTS (
                        SELECT 1 FROM task_handovers incoming
                        WHERE incoming.task_id = t.id AND incoming.to_shift_date = s.shift_date
                          AND incoming.to_shift_name = s.shift_name
                    ) AS carriedIn,
-                   DATE_FORMAT(DATE_ADD(t.started_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS startedAtDhaka,
+                   DATE_FORMAT(DATE_ADD(
+                       CASE
+                           WHEN outgoing.progress_recorded_at_transfer = 1 THEN outgoing.started_at_transfer
+                           WHEN t.started_at <= s.cutoff THEN t.started_at
+                       END, INTERVAL 6 HOUR
+                   ), '%d-%m-%Y %h:%i:%s %p') AS startedAtDhaka,
                    NULL AS completedAtDhaka,
                    DATE_FORMAT(outgoing.to_shift_date, '%Y-%m-%d') AS nextShiftDate,
                    outgoing.to_shift_name AS nextShiftName, owner.email AS ownerEmail,

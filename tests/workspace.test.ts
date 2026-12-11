@@ -53,7 +53,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "schema/005-task-follow-up.sql",
         "schema/006-task-timing.sql",
         "schema/007-checklist-schedules.sql", "schema/008-report-exceptions.sql", "schema/009-session-revocation.sql",
-        "schema/010-shift-task-removal.sql", "schema/011-report-recovery.sql",
+        "schema/010-shift-task-removal.sql", "schema/011-report-recovery.sql", "schema/012-handover-report-progress.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -232,15 +232,21 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const [task] = await (await api(currentTasksUrl, officer)).json();
     assert.equal(task.startedAtDhaka, null);
     assert.equal(task.completedAtDhaka, null);
-    const setStatus = (cookie: string, id: number, status: string) => api("/tasks/status", cookie, { id: String(id), status });
-    assert.equal((await setStatus(officer, task.id, "Completed")).status, 409);
-    assert.equal((await setStatus(officer, task.id, "In progress")).status, 204);
+    const setStatus = (cookie: string, task: { id: number; followUpRevision: number }, status: string) =>
+        api("/tasks/status", cookie, { id: String(task.id), revision: String(task.followUpRevision), status });
+    for (const revision of [undefined, "4294967296"]) {
+        const invalid = await api("/tasks/status", officer, { id: String(task.id), revision, status: "In progress" });
+        assert.equal(invalid.status, 400);
+        assert.equal((await invalid.json()).code, "TASK_REVISION_REQUIRED");
+    }
+    assert.equal((await setStatus(officer, task, "Completed")).status, 409);
+    assert.equal((await setStatus(officer, task, "In progress")).status, 204);
     const [started] = await (await api(currentTasksUrl, officer)).json();
     assert.equal(started.status, "In progress");
     assert.match(started.startedAtDhaka, /^\d{2}-\d{2}-\d{4} \d{2}:\d{2}:\d{2} [AP]M$/);
     assert.equal(started.completedAtDhaka, null);
-    assert.equal((await setStatus(officer, task.id, "In progress")).status, 204);
-    assert.equal((await setStatus(officer, task.id, "Completed")).status, 204);
+    assert.equal((await setStatus(officer, started, "In progress")).status, 204);
+    assert.equal((await setStatus(officer, started, "Completed")).status, 204);
     const [completed] = await (await api(currentTasksUrl, officer)).json();
     assert.equal(completed.status, "Completed");
     assert.equal(completed.startedAtDhaka, started.startedAtDhaka);
@@ -249,7 +255,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "SELECT TIMESTAMPDIFF(SECOND, started_at, completed_at) AS elapsed FROM shift_tasks WHERE id = ?", [task.id],
     );
     assert.ok(typeof timing.elapsed === "number" && timing.elapsed >= 0);
-    assert.equal((await setStatus(officer, task.id, "In progress")).status, 409);
+    assert.equal((await setStatus(officer, completed, "In progress")).status, 409);
     const [audit] = await (await api("/task-history", officer)).json();
     assert.equal(audit.changedByEmail, "officer@example.test");
     const note = "Private task note excluded from the audit log";
@@ -341,6 +347,15 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.ok(!delivered.at(-1)?.text.includes(notes), "The task details belong in the attachment");
     const sentExcel = await (await api(`/reports/delivery?${reportQuery}`, officer)).json();
     assert.equal(sentExcel.attachmentFormat, "xlsx");
+    const previousReportUrl = "/reports/previous-delivery?date=2020-01-02&shift=morning";
+    assert.equal((await api(previousReportUrl, "")).status, 401);
+    assert.equal((await api("/reports/previous-delivery?date=2020-02-30&shift=morning", officer)).status, 400);
+    assert.deepEqual(await (await api(previousReportUrl, officer)).json(), {
+        shift: { date: "2020-01-01", name: "night" }, deliveryStatus: "Sent",
+    });
+    assert.deepEqual(await (await api("/reports/previous-delivery?date=2020-01-02&shift=evening", officer)).json(), {
+        shift: { date: "2020-01-02", name: "morning" }, deliveryStatus: null,
+    });
     await setup.execute("UPDATE shift_tasks SET notes = 'Updated after sending' WHERE id = ?", [exportTask.insertId]);
     const saved = await (await api(`/reports/snapshot?${reportQuery}`, officer)).json();
     assert.equal(saved.revision, preview.revision);
@@ -595,7 +610,10 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal((await saveFollowUp({ ...fields, ownerId: pendingAccount.user.id })).success, false);
     assert.equal((await saveFollowUp({ ...fields, dueAtDhaka: "2026-02-30T11:00" })).success, false);
     assert.equal((await saveFollowUp({ ...fields, blockerReason: "", blockerTicket: "" })).success, false);
-    assert.equal((await saveFollowUp(fields)).success, true);
+    assert.equal((await (await api("/tasks/follow-up", admin, fields)).json()).success, true);
+    const staleStart = await setStatus(freshOfficer, followUp, "In progress");
+    assert.equal(staleStart.status, 409);
+    assert.equal((await staleStart.json()).code, "TASK_CHANGED");
     assert.equal((await saveFollowUp({ ...fields, ownerId: "" })).success, false, "A stale save must not overwrite the owner");
     const readFollowUp = async () => (await list()).find((entry: { id: number }) => entry.id === followUp.id);
     const blockedTask = await readFollowUp();
@@ -629,23 +647,33 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(pendingTask.status, "Pending");
     assert.equal(pendingTask.blockerTicket, null);
     assert.equal((await saveFollowUp({ ...fields, revision: String(pendingTask.followUpRevision), blockerReason: "" })).success, true);
-    assert.equal((await setStatus(freshOfficer, followUp.id, "In progress")).status, 204);
+    assert.equal((await setStatus(freshOfficer, await readFollowUp(), "In progress")).status, 204);
     const startedFollowUp = await readFollowUp();
     assert.equal(startedFollowUp.blockerTicket, null);
     assert.ok(startedFollowUp.startedAtDhaka);
     assert.equal((await saveFollowUp({ ...fields, revision: String(startedFollowUp.followUpRevision) })).success, true);
+    const staleComplete = await setStatus(freshOfficer, startedFollowUp, "Completed");
+    assert.equal(staleComplete.status, 409);
+    assert.equal((await staleComplete.json()).code, "TASK_CHANGED");
     const blockedAfterStart = await readFollowUp();
+    assert.equal(blockedAfterStart.status, "Blocked");
+    assert.equal(blockedAfterStart.blockerTicket, ticket);
     assert.equal(blockedAfterStart.startedAtDhaka, startedFollowUp.startedAtDhaka);
     assert.equal((await saveFollowUp({ ...unblocked, revision: String(blockedAfterStart.followUpRevision) })).success, true);
-    assert.equal((await readFollowUp()).status, "In progress");
-    assert.equal((await setStatus(freshOfficer, followUp.id, "Completed")).status, 204);
+    const readyToComplete = await readFollowUp();
+    assert.equal(readyToComplete.status, "In progress");
+    assert.equal((await setStatus(freshOfficer, readyToComplete, "Completed")).status, 204);
     const completedFollowUp = await readFollowUp();
     assert.equal(completedFollowUp.status, "Completed");
     assert.equal(completedFollowUp.isOverdue, 0);
     assert.equal(completedFollowUp.blockerTicket, null);
     assert.equal(completedFollowUp.ownerId, owner.id);
     assert.equal((await saveFollowUp({ ...fields, revision: String(completedFollowUp.followUpRevision) })).success, false);
-    assert.equal((await setStatus(freshOfficer, followUp.id, "Pending")).status, 204);
+    const staleReopen = await setStatus(freshOfficer, readyToComplete, "Pending");
+    assert.equal(staleReopen.status, 409);
+    assert.equal((await staleReopen.json()).code, "TASK_CHANGED");
+    assert.equal((await readFollowUp()).status, "Completed");
+    assert.equal((await setStatus(freshOfficer, completedFollowUp, "Pending")).status, 204);
     const reopened = await readFollowUp();
     assert.equal(reopened.startedAtDhaka, startedFollowUp.startedAtDhaka);
     assert.equal(reopened.completedAtDhaka, null);
@@ -745,9 +773,14 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         { date: "2021-02-27", name: "night" },
     ] as const;
     const [exceptionTask] = await setup.execute<mysql.ResultSetHeader>(
-        `INSERT INTO shift_tasks (name, shift_date, shift_name, status, due_at, owner_user_id, blocker_reason, blocker_ticket)
-         VALUES ('Repeated blocked work', ?, 'evening', 'Blocked', ?, ?, ?, ?)`,
+        `INSERT INTO shift_tasks (name, shift_date, shift_name, status, due_at, owner_user_id, blocker_reason, blocker_ticket, notes)
+         VALUES ('Repeated blocked work', ?, 'evening', 'Blocked', ?, ?, ?, ?, 'Original handover note')`,
         [historyShifts[0].date, "2021-02-27 08:00:00", owner.id, "Waiting at handover", "INC-EXCEPTION"],
+    );
+    const [startedBeforeHandover] = await setup.execute<mysql.ResultSetHeader>(
+        `INSERT INTO shift_tasks (name, shift_date, shift_name, status, started_at)
+         VALUES ('Started before transfer', ?, 'morning', 'In progress', '2021-02-27 08:00:00')`,
+        [exceptionShift.date],
     );
     await setup.execute(
         `INSERT INTO shift_tasks (name, shift_date, shift_name, status, due_at) VALUES
@@ -763,12 +796,22 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     } finally {
         exceptionConnection.release();
     }
+    const exceptionQuery = `date=${exceptionShift.date}&shift=${exceptionShift.name}`;
+    const beforeLaterEdits = await (await api(`/reports/snapshot?${exceptionQuery}`, freshOfficer)).json();
     await setup.execute(
-        "UPDATE shift_tasks SET status = 'Completed', due_at = NULL, owner_user_id = NULL, blocker_reason = NULL, blocker_ticket = NULL WHERE id = ?",
+        `UPDATE shift_tasks
+         SET status = 'Completed', due_at = NULL, owner_user_id = NULL, blocker_reason = NULL, blocker_ticket = NULL,
+             notes = 'Later shift note', started_at = '2021-02-27 10:00:00'
+         WHERE id = ?`,
         [exceptionTask.insertId],
     );
-    const exceptionQuery = `date=${exceptionShift.date}&shift=${exceptionShift.name}`;
     const exceptionPreview = await (await api(`/reports/snapshot?${exceptionQuery}`, freshOfficer)).json();
+    assert.equal(exceptionPreview.revision, beforeLaterEdits.revision);
+    const historicalTask = exceptionPreview.tasks.find((task: { id: number }) => task.id === exceptionTask.insertId);
+    assert.equal(historicalTask.notes, "Original handover note");
+    assert.equal(historicalTask.startedAtDhaka, undefined);
+    const timedTask = exceptionPreview.tasks.find((task: { id: number }) => task.id === startedBeforeHandover.insertId);
+    assert.equal(timedTask.startedAtDhaka, "27-02-2021 02:00:00 PM");
     assert.equal(exceptionPreview.exceptions.length, 1);
     assert.deepEqual(exceptionPreview.exceptions[0].reasons, ["Overdue", "Blocked", "Carried over 3 times"]);
     assert.equal(exceptionPreview.exceptions[0].ownerEmail, adminEmail);
@@ -780,9 +823,24 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const exceptionText = excelCells(new Uint8Array(await exceptionXlsx.arrayBuffer()));
     assert.ok(exceptionText.indexOf("Exceptions") >= 0 && exceptionText.indexOf("Exceptions") < exceptionText.indexOf("Full task list"));
     assert.match(exceptionText, /Overdue, Blocked, Carried over 3 times/);
+    assert.match(exceptionText, /Original handover note/);
+    assert.doesNotMatch(exceptionText, /Later shift note/);
     const exceptionPdf = await api(`/reports/file?${exceptionQuery}&format=pdf&revision=${exceptionPreview.revision}`, freshOfficer);
     assert.equal(exceptionPdf.status, 200);
     assert.equal(Buffer.from(await exceptionPdf.arrayBuffer()).subarray(0, 5).toString(), "%PDF-");
+
+    await setup.execute(
+        `UPDATE task_handovers
+         SET progress_recorded_at_transfer = 0, notes_at_transfer = NULL, started_at_transfer = NULL
+         WHERE from_shift_date = ? AND from_shift_name = ? AND task_id IN (?, ?)`,
+        [exceptionShift.date, exceptionShift.name, exceptionTask.insertId, startedBeforeHandover.insertId],
+    );
+    const legacyProgress: { id: number; notes: string | null; startedAtDhaka: string | null }[] =
+        await (await api(`/reports?${exceptionQuery}`, freshOfficer)).json();
+    const legacyTask = legacyProgress.find(task => task.id === exceptionTask.insertId);
+    assert.equal(legacyTask?.notes, null);
+    assert.equal(legacyTask?.startedAtDhaka, null);
+    assert.equal(legacyProgress.find(task => task.id === startedBeforeHandover.insertId)?.startedAtDhaka, "27-02-2021 02:00:00 PM");
 
     const browserSignIn = await request("/api/auth/sign-in/email", {
         body: { email: officerEmail, password: newPassword, rememberMe: false },
@@ -857,7 +915,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const removable = await findTask(`/tasks?${removalQuery}`);
     assert.ok(removable);
     assert.ok(await findTask(`/reports?${removalQuery}`));
-    assert.equal((await setStatus(renewedCookie, removable.id, "In progress")).status, 204);
+    assert.equal((await setStatus(renewedCookie, removable, "In progress")).status, 204);
     const removalFields = { id: String(removable.id) };
     assert.equal((await api("/tasks/remove", "", removalFields)).status, 401);
     const removeResponse = await api("/tasks/remove", renewedCookie, removalFields);
@@ -868,7 +926,9 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         event.action === "tasks.removed" && event.actorEmail === officerEmail && event.targetId === String(removable.id)
     ));
     assert.equal((await (await api("/tasks/remove", renewedCookie, removalFields)).json()).success, false);
-    assert.equal((await setStatus(renewedCookie, removable.id, "Completed")).status, 400);
+    const removedStatus = await setStatus(renewedCookie, removable, "Completed");
+    assert.equal(removedStatus.status, 409);
+    assert.equal((await removedStatus.json()).code, "TASK_CHANGED");
     assert.equal((await api("/tasks/checklist", renewedCookie, {})).status, 204);
     assert.equal(await findTask(`/tasks?${removalQuery}`), undefined);
     assert.equal(await findTask(`/reports?${removalQuery}`), undefined);

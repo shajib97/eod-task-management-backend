@@ -69,11 +69,13 @@ Migration [`010-shift-task-removal.sql`](schema/010-shift-task-removal.sql) adds
 
 Migration [`011-report-recovery.sql`](schema/011-report-recovery.sql) stores the next report shift and manual delivery verification time. Apply it before restarting the backend or report worker.
 
+Migration [`012-handover-report-progress.sql`](schema/012-handover-report-progress.sql) adds notes and start time to the handover snapshot. Apply it before restarting the backend and the report and handover workers.
+
 ## Task ownership and blockers
 
 - Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
 - Due times use the Dhaka clock on input and display and are stored in UTC. A due task is flagged overdue until completed. Blocking requires a reason or an incident ticket. Unblocking returns a started task to In progress and an unstarted task to Pending.
-- Follow-up edits check a task revision before writing. Blocked tasks move into the next shift with their owner, due time, and blocker intact. Status changes enter Task History. Follow-up changes enter the Audit Log with actor and change metadata.
+- Status updates and follow-up edits include the task revision last seen by the operator. A stale status update returns HTTP 409 and the workspace refreshes so the operator can review the latest details before retrying. Blocked tasks move into the next shift with their owner, due time, and blocker intact. Status changes enter Task History. Follow-up changes enter the Audit Log with actor and change metadata.
 - Removing a task excludes it from the current checklist, newly prepared reports for that shift, and future handovers. It preserves the task's history, prior report snapshots, and recurring template. Regenerating the current checklist keeps the task removed.
 - Start task records the first start time and moves the task to In progress. Mark complete records completion after work has started. A task keeps its first start through blockers, handovers, and reopening. Reopening clears the active completion time and leaves previous completions in Task History. The UI and report files display Dhaka time.
 
@@ -82,6 +84,7 @@ Migration [`011-report-recovery.sql`](schema/011-report-recovery.sql) stores the
 - Signed-in operators and admins can preview and download PDF and Excel files from Reports. The PDF opens in the browser's PDF viewer. The Excel preview shows the worksheet data in the app, and the download is an actual `.xlsx` file.
 - Manual sends attach the selected format and record the authenticated sender. Automatic emails attach a PDF. A shift can still be emailed only once after it ends. Existing queued snapshots keep their original recipients and data.
 - Structured reports begin with an Exceptions section listing overdue unfinished tasks, unresolved blockers, and tasks handed over at least twice by the selected shift. An ended shift uses its Dhaka end time as the overdue cutoff. New handovers preserve the owner, due time, and blocker state at transfer. Older saved reports and transfers can only show exception information supported by the data that was recorded.
+- Handed-over rows use the notes and start time captured when the task transferred. For legacy transfers, the notes are blank and the first start time is shown only if it was within or before the reported shift's cutoff. Existing saved snapshots keep their original contents.
 - Existing plain-text snapshots can be exported in either format with their saved text intact. New snapshots store structured task data for the worksheet. Files are generated from the saved snapshot after queueing or sending, with a 10 MB limit per file.
 - The file endpoint accepts `date`, `shift`, `format` (`pdf` or `xlsx`), and optional `view=inline` for PDF. The frontend includes the snapshot `revision` when opening files or sending to prevent a changed draft from being sent without review. PDFs embed the full static Noto Sans Bengali font from release 3.011 for Bangla and Latin text. [Font release](https://github.com/notofonts/bengali/releases/tag/NotoSansBengali-v3.011) · [Font license](assets/fonts/OFL-NotoSansBengali.txt)
 
