@@ -12,7 +12,8 @@ type AuditAction =
     | "access.approved" | "access.activated" | "access.deactivated" | "access.removed"
     | "access.invitation" | "access.admin_denied"
     | "tasks.created" | "tasks.status_changed" | "tasks.notes_changed" | "tasks.follow_up_changed" | "tasks.checklist_generated" | "tasks.handed_over"
-    | "templates.created" | "templates.renamed" | "templates.status_changed"
+    | "templates.created" | "templates.renamed" | "templates.status_changed" | "templates.schedule_changed"
+    | "templates.holiday_saved" | "templates.holiday_removed"
     | "reports.queued" | "reports.delivery"
     | "settings.report_email_changed" | "audit.viewed";
 
@@ -31,7 +32,7 @@ type AuditOutcome = typeof auditOutcomes[number];
 type AuditEvent = {
     action: AuditAction;
     actor: AuditActor;
-    target: { type: "account" | "approval" | "route" | "task" | "shift" | "template" | "report" | "settings" | "audit_log"; id?: string | number };
+    target: { type: "account" | "approval" | "route" | "task" | "shift" | "template" | "holiday" | "report" | "settings" | "audit_log"; id?: string | number };
     outcome?: AuditOutcome;
     details?: Record<string, string | number | boolean | null>;
 };

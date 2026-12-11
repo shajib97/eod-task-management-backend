@@ -15,7 +15,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
 | Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/{delivery,snapshot,file}`, `POST /api/workspace/reports/send` | Operator or admin |
 | Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
-| Task templates | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name}` | Admin |
+| Task templates and holiday calendar | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name,schedule}`, `GET` and `POST /api/workspace/templates/holidays`, `POST /api/workspace/templates/holidays/remove` | Admin |
 | Report recipients | `GET` and `POST /api/workspace/settings/email` | Admin |
 | Audit Log | `GET /api/workspace/audit-events` | Admin |
 
@@ -60,6 +60,8 @@ Migration [`005-task-follow-up.sql`](schema/005-task-follow-up.sql) adds task ow
 
 Migration [`006-task-timing.sql`](schema/006-task-timing.sql) adds the start timestamp and In progress status. Existing completion timestamps and task history are preserved.
 
+Migration [`007-checklist-schedules.sql`](schema/007-checklist-schedules.sql) adds template schedules and the holiday calendar. Grant the runtime account SELECT, INSERT, UPDATE, and DELETE on `checklist_holidays` if it uses table-level grants. Migration [`008-report-exceptions.sql`](schema/008-report-exceptions.sql) adds report context to handovers. Apply both before starting updated API and worker processes.
+
 ## Task ownership and blockers
 
 - Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
@@ -71,6 +73,7 @@ Migration [`006-task-timing.sql`](schema/006-task-timing.sql) adds the start tim
 
 - Signed-in operators and admins can preview and download PDF and Excel files from Reports. The PDF opens in the browser's PDF viewer. The Excel preview shows the worksheet data in the app, and the download is an actual `.xlsx` file.
 - Manual sends attach the selected format and record the authenticated sender. Automatic emails attach a PDF. A shift can still be emailed only once after it ends. Existing queued snapshots keep their original recipients and data.
+- Structured reports begin with an Exceptions section listing overdue unfinished tasks, unresolved blockers, and tasks handed over at least twice by the selected shift. An ended shift uses its Dhaka end time as the overdue cutoff. New handovers preserve the owner, due time, and blocker state at transfer. Older saved reports and transfers can only show exception information supported by the data that was recorded.
 - Existing plain-text snapshots can be exported in either format with their saved text intact. New snapshots store structured task data for the worksheet. Files are generated from the saved snapshot after queueing or sending, with a 10 MB limit per file.
 - The file endpoint accepts `date`, `shift`, `format` (`pdf` or `xlsx`), and optional `view=inline` for PDF. The frontend includes the snapshot `revision` when opening files or sending to prevent a changed draft from being sent without review. PDFs embed the full static Noto Sans Bengali font from release 3.011 for Bangla and Latin text. [Font release](https://github.com/notofonts/bengali/releases/tag/NotoSansBengali-v3.011) · [Font license](assets/fonts/OFL-NotoSansBengali.txt)
 
@@ -103,6 +106,8 @@ npm run jobs:reports -- --send
 The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker take a lock for the individual shift. An operator can manually send a pending report using its saved content and recipients. Stop the old backend and report worker before switching to this locking scheme. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
 
 `npm run test:email` sends the existing dummy report to `REPORT_TEST_TO`.
+
+Both automatic and manual checklist generation use the shift start date in Dhaka. Templates can repeat daily, on selected weekdays, on the last calendar day of the month, or on saved holiday dates. Daily, weekday, and month-end rules can skip configured holidays. Admins manage the holiday calendar in Task Templates. Schedule changes apply when generating checklists and preserve existing tasks.
 
 ## Tests
 

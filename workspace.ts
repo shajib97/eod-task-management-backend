@@ -9,12 +9,14 @@ import { getReportSnapshot, isReportFormat } from "./lib/report-snapshot";
 import { RequestError } from "./lib/request-error";
 import { getShiftReportData } from "./lib/shift-report-data";
 import { getShiftTasks, getTaskAssignees } from "./lib/shift-tasks";
-import { getTaskTemplates } from "./lib/task-templates";
+import { getChecklistHolidays, getTaskTemplates } from "./lib/task-templates";
 import { sendSelectedShiftReport } from "./services/reports";
 import { recordSessionActivity } from "./services/session-activity";
 import { saveEmailReportSettings } from "./services/settings";
 import { addTask, generateShiftChecklist, updateTaskFollowUp, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
-import { addTaskTemplate, renameTaskTemplate, updateTemplateStatus } from "./services/task-templates";
+import {
+    addTaskTemplate, removeChecklistHoliday, renameTaskTemplate, saveChecklistHoliday, updateTemplateSchedule, updateTemplateStatus,
+} from "./services/task-templates";
 import { addApprovedUser, manageApprovedUser, resendInvitation } from "./services/users";
 import { getAuditEvents } from "./services/audit-events";
 import { getApprovedUsers, getHandovers, getRecentTaskActivity, getTaskHistory } from "./services/workspace-queries";
@@ -124,6 +126,7 @@ workspace.get("/reports/file", async (request, response) => {
 workspace.get("/audit-events", read(getAuditEvents, requireAdmin));
 workspace.get("/users", read(getApprovedUsers, requireAdmin));
 workspace.get("/templates", read(getTaskTemplates, requireAdmin));
+workspace.get("/templates/holidays", read(getChecklistHolidays, requireAdmin));
 workspace.get("/settings/email", read(getEmailReportSettings, requireAdmin));
 
 workspace.post("/tasks", write(addTask));
@@ -138,6 +141,9 @@ workspace.post("/users/invite", write(resendInvitation, requireAdmin));
 workspace.post("/templates", write(addTaskTemplate, requireAdmin));
 workspace.post("/templates/status", write(updateTemplateStatus, requireAdmin));
 workspace.post("/templates/name", write(renameTaskTemplate, requireAdmin));
+workspace.post("/templates/schedule", write(updateTemplateSchedule, requireAdmin));
+workspace.post("/templates/holidays", write(saveChecklistHoliday, requireAdmin));
+workspace.post("/templates/holidays/remove", write(removeChecklistHoliday, requireAdmin));
 workspace.post("/settings/email", write(saveEmailReportSettings, requireAdmin));
 workspace.post("/shifts/sync", write(async () => {
     try {

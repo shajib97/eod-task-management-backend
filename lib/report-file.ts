@@ -35,8 +35,24 @@ async function renderPdf(report: ReportSnapshot) {
     if (report.tasks === null) {
         pdf.fillColor("#172033").text(report.legacyText ?? "");
     } else {
+        pdf.fillColor("#172033").fontSize(15).text("Exceptions");
+        if (!report.exceptions.length) {
+            pdf.fontSize(10).fillColor("#43526a").text("No exceptions recorded.");
+        }
+        for (const task of report.exceptions) {
+            if (pdf.y > pdf.page.height - pdf.page.margins.bottom - 70) pdf.addPage();
+            pdf.fillColor("#172033").fontSize(11).text(`#${task.id}  ${task.name}`);
+            pdf.fontSize(10).fillColor("#43526a").text(`${task.reasons.join("  |  ")}  |  ${task.status}`);
+            if (task.ownerEmail) pdf.text(`Owner: ${task.ownerEmail}`);
+            if (task.dueAtDhaka) pdf.text(`Due (Dhaka): ${task.dueAtDhaka.replace("T", " ")}`);
+            if (task.blockerTicket) pdf.text(`Ticket: ${task.blockerTicket}`);
+            if (task.blockerReason) pdf.text(`Blocker: ${task.blockerReason}`);
+            pdf.moveDown(0.4);
+        }
+        pdf.moveDown(0.5);
+        pdf.fillColor("#172033").fontSize(15).text("Full task list");
         const totals = reportSummary(report.tasks);
-        pdf.fillColor("#172033").text(
+        pdf.fontSize(10).text(
             `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`,
         );
         pdf.moveDown();
@@ -88,6 +104,26 @@ function renderWorkbook(report: ReportSnapshot) {
             rows.push([textCell(line, { columnSpan: columns.length, wrap: true })]);
         }
     } else {
+        rows.push([textCell("Exceptions", { columnSpan: columns.length, fontWeight: "bold", height: 22, backgroundColor: "#f4d57e" })]);
+        if (report.exceptions.length) {
+            rows.push(["Task ID", "Task", "Exceptions", "Status", "Owner", "Due (Dhaka)", "Ticket", "Blocker"]
+                .map(label => textCell(label, { fontWeight: "bold", backgroundColor: "#e8eef5" })));
+            for (const task of report.exceptions) {
+                rows.push([
+                    task.id,
+                    textCell(task.name, { wrap: true }),
+                    textCell(task.reasons.join(", "), { wrap: true }),
+                    textCell(task.status),
+                    textCell(task.ownerEmail ?? "", { wrap: true }),
+                    textCell(task.dueAtDhaka?.replace("T", " ") ?? ""),
+                    textCell(task.blockerTicket ?? "", { wrap: true }),
+                    textCell(task.blockerReason ?? "", { wrap: true }),
+                ]);
+            }
+        } else {
+            rows.push([textCell("No exceptions recorded.", { columnSpan: columns.length })]);
+        }
+        rows.push([textCell("Full task list", { columnSpan: columns.length, fontWeight: "bold", height: 22, backgroundColor: "#f4d57e" })]);
         const totals = reportSummary(report.tasks);
         rows.push(
             [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`, { columnSpan: columns.length })],
@@ -114,6 +150,6 @@ function renderWorkbook(report: ReportSnapshot) {
     return writeXlsxFile(rows, {
         sheet: "Shift report",
         columns: columns.map(({ width }) => ({ width })),
-        stickyRowsCount: report.tasks === null ? 3 : 4,
+        stickyRowsCount: report.tasks === null ? 3 : 2,
     }).toBuffer();
 }

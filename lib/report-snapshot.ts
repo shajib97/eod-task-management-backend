@@ -25,6 +25,9 @@ export interface ReportTask {
     dueAtDhaka?: string | null;
     blockerReason?: string | null;
     blockerTicket?: string | null;
+    overdue?: number | boolean;
+    blocked?: number | boolean;
+    handoverCount?: number;
 }
 
 interface SavedReport extends RowDataPacket {
@@ -63,6 +66,22 @@ export function reportDestination(task: ReportTask) {
     return task.nextShiftDate && task.nextShiftName ? `${task.nextShiftDate} ${task.nextShiftName}` : "";
 }
 
+function reportExceptions(tasks: ReportTask[]) {
+    return tasks.flatMap(task => {
+        const reasons: string[] = [];
+        if (task.overdue) reasons.push("Overdue");
+        if (task.blocked || task.reportStatus === "Blocked") reasons.push("Blocked");
+        if ((task.handoverCount ?? 0) >= 2) reasons.push(`Carried over ${task.handoverCount} times`);
+        if (reasons.length === 0) return [];
+        return [{
+            id: task.id, name: task.name, status: task.reportStatus, reasons,
+            overdue: Boolean(task.overdue),
+            ownerEmail: task.ownerEmail ?? null, dueAtDhaka: task.dueAtDhaka ?? null,
+            blockerReason: task.blockerReason ?? null, blockerTicket: task.blockerTicket ?? null,
+        }];
+    });
+}
+
 export async function buildReportSnapshot(shift: ShiftKey, saved?: SavedReport, connection: ReportConnection = db) {
     const taskRows = saved ? saved.report_tasks : await getShiftReportData(shift, connection);
     // Project fields in a fixed order so MySQL's JSON key ordering cannot change the revision.
@@ -73,12 +92,14 @@ export async function buildReportSnapshot(shift: ShiftKey, saved?: SavedReport, 
         nextShiftDate: task.nextShiftDate, nextShiftName: task.nextShiftName,
         ownerEmail: task.ownerEmail ?? undefined, dueAtDhaka: task.dueAtDhaka ?? undefined,
         blockerReason: task.blockerReason ?? undefined, blockerTicket: task.blockerTicket ?? undefined,
+        overdue: task.overdue ? true : undefined, blocked: task.blocked ? true : undefined,
+        handoverCount: task.handoverCount ? Number(task.handoverCount) : undefined,
     })) ?? null;
     const subject = saved?.report_subject ?? reportSubject(shift);
     const legacyText = tasks === null ? saved?.report_body ?? null : null;
     const content = { shift: { date: shift.date, name: shift.name }, subject, tasks, legacyText };
     const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
-    return { ...content, revision };
+    return { ...content, revision, exceptions: tasks ? reportExceptions(tasks) : [] };
 }
 
 export async function getReportSnapshot(shift: ShiftKey) {
@@ -102,12 +123,18 @@ export function reportEmailBody(shift: ShiftKey, format: ReportFormat, submitted
 // Preserve the text snapshot for deployments that still read the original delivery record.
 export function reportText(shift: ShiftKey, tasks: ReportTask[], submittedBy?: string) {
     const summary = reportSummary(tasks);
+    const exceptions = reportExceptions(tasks);
     const lines = [
         "EOD Task Management \u2014 Shift Report",
         `Shift start date: ${shift.date}`,
         `Shift: ${shift.name}`,
         "Time zone: Asia/Dhaka",
         ...(submittedBy ? [`Submitted by: ${submittedBy}`] : []),
+        "",
+        "Exceptions",
+        ...(exceptions.length
+            ? exceptions.map(task => `#${task.id} ${task.name} — ${task.reasons.join(", ")}`)
+            : ["No exceptions recorded."]),
         "",
         `Total tasks: ${summary.total}`,
         `Completed: ${summary.completed}`,

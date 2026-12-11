@@ -32,6 +32,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "schema/003-audit-events.sql", "schema/004-report-attachments.sql",
         "schema/005-task-follow-up.sql",
         "schema/006-task-timing.sql",
+        "schema/007-checklist-schedules.sql", "schema/008-report-exceptions.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -574,6 +575,96 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         .filter((entry: { taskId: number }) => entry.taskId === followUp.id)
         .map((entry: { newStatus: string }) => entry.newStatus);
     assert.deepEqual(transitions, ["Blocked", "Pending", "Completed", "In progress", "Blocked", "In progress", "Blocked", "Pending", "Blocked"]);
+
+    assert.equal((await api("/templates/holidays", freshOfficer)).status, 403);
+    const fridayHoliday = { date: "2032-02-27", name: "Fixture holiday" };
+    assert.equal((await api("/templates/holidays", admin, { ...fridayHoliday, date: "2032-02-30" })).status, 400);
+    assert.equal((await api("/templates/holidays", admin, fridayHoliday)).status, 204);
+    assert.deepEqual(await (await api("/templates/holidays", admin)).json(), [fridayHoliday]);
+    const schedules = [
+        { name: "Daily checklist fixture", shift: "morning" },
+        { name: "Friday checklist fixture", shift: "morning", scheduleMode: "weekdays", weekdaysMask: "16" },
+        { name: "Skip holidays checklist fixture", shift: "morning", scheduleMode: "daily", skipHolidays: "on" },
+        { name: "Month-end checklist fixture", shift: "morning", scheduleMode: "month-end" },
+        { name: "Holiday-only checklist fixture", shift: "morning", scheduleMode: "holidays" },
+    ];
+    for (const template of schedules) assert.equal((await api("/templates", admin, template)).status, 204);
+    assert.equal((await api("/templates", admin, { name: "Invalid weekday fixture", shift: "morning", scheduleMode: "weekdays", weekdaysMask: "0" })).status, 400);
+    const templates: { id: number; name: string; scheduleMode: string }[] = await (await api("/templates", admin)).json();
+    const dailyTemplate = templates.find(template => template.name === schedules[0].name);
+    assert.ok(dailyTemplate);
+    assert.equal(dailyTemplate.scheduleMode, "daily");
+    const { generateTasksForShift } = await import("../lib/task-templates");
+    const scheduleConnection = await db.getConnection();
+    try {
+        for (const date of ["2032-02-27", "2032-02-27", "2032-02-28", "2032-02-29"]) {
+            await generateTasksForShift(scheduleConnection, { date, name: "morning" });
+        }
+        const forDate = async (date: string) => (await (await api(`/tasks?date=${date}&shift=morning`, freshOfficer)).json())
+            .map((entry: { name: string }) => entry.name);
+        assert.deepEqual(await forDate("2032-02-27"), [schedules[0].name, schedules[1].name, schedules[4].name]);
+        assert.deepEqual(await forDate("2032-02-28"), [schedules[0].name, schedules[2].name]);
+        assert.deepEqual(await forDate("2032-02-29"), [schedules[0].name, schedules[2].name, schedules[3].name]);
+        const change = { id: String(dailyTemplate.id), scheduleMode: "weekdays", weekdaysMask: "2" };
+        assert.equal((await api("/templates/schedule", freshOfficer, change)).status, 403);
+        assert.equal((await api("/templates/schedule", admin, change)).status, 204);
+        await generateTasksForShift(scheduleConnection, { date: "2032-03-01", name: "morning" });
+        assert.deepEqual(await forDate("2032-03-01"), [schedules[2].name]);
+        assert.ok((await forDate("2032-02-27")).includes(schedules[0].name));
+        assert.equal((await api("/templates/holidays/remove", admin, { date: fridayHoliday.date })).status, 204);
+        assert.deepEqual(await (await api("/templates/holidays", admin)).json(), []);
+    } finally {
+        scheduleConnection.release();
+    }
+
+    // Review a morning after its cutoff, even though the task later moved and was resolved.
+    const exceptionShift = { date: "2021-02-27", name: "morning" } as const;
+    const historyShifts = [
+        { date: "2021-02-26", name: "evening" },
+        { date: "2021-02-26", name: "night" },
+        exceptionShift,
+        { date: "2021-02-27", name: "evening" },
+        { date: "2021-02-27", name: "night" },
+    ] as const;
+    const [exceptionTask] = await setup.execute<mysql.ResultSetHeader>(
+        `INSERT INTO shift_tasks (name, shift_date, shift_name, status, due_at, owner_user_id, blocker_reason, blocker_ticket)
+         VALUES ('Repeated blocked work', ?, 'evening', 'Blocked', ?, ?, ?, ?)`,
+        [historyShifts[0].date, "2021-02-27 08:00:00", owner.id, "Waiting at handover", "INC-EXCEPTION"],
+    );
+    await setup.execute(
+        `INSERT INTO shift_tasks (name, shift_date, shift_name, status, due_at) VALUES
+         ('Due after morning', ?, 'morning', 'Pending', '2021-02-27 10:00:00'),
+         ('Completed work', ?, 'morning', 'Completed', '2021-02-27 07:00:00')`,
+        [exceptionShift.date, exceptionShift.date],
+    );
+    const exceptionConnection = await db.getConnection();
+    try {
+        for (let index = 0; index < historyShifts.length - 1; index++) {
+            await handOverUnfinishedTasks(exceptionConnection, historyShifts[index], historyShifts[index + 1]);
+        }
+    } finally {
+        exceptionConnection.release();
+    }
+    await setup.execute(
+        "UPDATE shift_tasks SET status = 'Completed', due_at = NULL, owner_user_id = NULL, blocker_reason = NULL, blocker_ticket = NULL WHERE id = ?",
+        [exceptionTask.insertId],
+    );
+    const exceptionQuery = `date=${exceptionShift.date}&shift=${exceptionShift.name}`;
+    const exceptionPreview = await (await api(`/reports/snapshot?${exceptionQuery}`, freshOfficer)).json();
+    assert.equal(exceptionPreview.exceptions.length, 1);
+    assert.deepEqual(exceptionPreview.exceptions[0].reasons, ["Overdue", "Blocked", "Carried over 3 times"]);
+    assert.equal(exceptionPreview.exceptions[0].ownerEmail, adminEmail);
+    assert.equal(exceptionPreview.exceptions[0].blockerTicket, "INC-EXCEPTION");
+    assert.equal(exceptionPreview.exceptions[0].blockerReason, "Waiting at handover");
+    assert.equal(exceptionPreview.exceptions[0].dueAtDhaka, "2021-02-27T14:00");
+    const exceptionXlsx = await api(`/reports/file?${exceptionQuery}&format=xlsx&revision=${exceptionPreview.revision}`, freshOfficer);
+    assert.equal(exceptionXlsx.status, 200);
+    const exceptionText = excelCells(new Uint8Array(await exceptionXlsx.arrayBuffer()));
+    assert.ok(exceptionText.indexOf("Exceptions") >= 0 && exceptionText.indexOf("Exceptions") < exceptionText.indexOf("Full task list"));
+    assert.match(exceptionText, /Overdue, Blocked, Carried over 3 times/);
+    const exceptionPdf = await api(`/reports/file?${exceptionQuery}&format=pdf&revision=${exceptionPreview.revision}`, freshOfficer);
+    assert.equal(exceptionPdf.status, 200);
+    assert.equal(Buffer.from(await exceptionPdf.arrayBuffer()).subarray(0, 5).toString(), "%PDF-");
 
     const browserSignIn = await request("/api/auth/sign-in/email", {
         body: { email: officerEmail, password: newPassword, rememberMe: false },

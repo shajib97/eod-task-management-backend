@@ -1,13 +1,15 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { appendAuditEvent } from "./audit";
-
-type ShiftKey = {
-    date: string;
-    name: "morning" | "evening" | "night";
-};
+import type { ShiftKey } from "./current-shift";
+import type { TaskStatus } from "./shift-tasks";
 
 interface UnfinishedTask extends RowDataPacket {
     id: number;
+    status: Exclude<TaskStatus, "Completed">;
+    due_at: Date | null;
+    owner_user_id: string | null;
+    blocker_reason: string | null;
+    blocker_ticket: string | null;
 }
 
 export async function handOverUnfinishedTasks(connection: PoolConnection, from: ShiftKey, to: ShiftKey) {
@@ -19,7 +21,7 @@ export async function handOverUnfinishedTasks(connection: PoolConnection, from: 
         await connection.beginTransaction();
 
         const [tasks] = await connection.execute<UnfinishedTask[]>(
-            `SELECT id
+            `SELECT id, status, due_at, owner_user_id, blocker_reason, blocker_ticket
        FROM shift_tasks
        WHERE shift_date = ? AND shift_name = ? AND status <> 'Completed'
        ORDER BY id
@@ -31,9 +33,13 @@ export async function handOverUnfinishedTasks(connection: PoolConnection, from: 
             await connection.execute(
                 `INSERT INTO task_handovers (
            task_id, from_shift_date, from_shift_name,
-           to_shift_date, to_shift_name
-         ) VALUES (?, ?, ?, ?, ?)`,
-                [task.id, from.date, from.name, to.date, to.name],
+           to_shift_date, to_shift_name,
+           status_at_transfer, due_at_transfer, owner_at_transfer, blocker_reason_at_transfer, blocker_ticket_at_transfer
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    task.id, from.date, from.name, to.date, to.name,
+                    task.status, task.due_at, task.owner_user_id, task.blocker_reason, task.blocker_ticket,
+                ],
             );
 
             await connection.execute(

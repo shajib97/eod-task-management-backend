@@ -5,6 +5,7 @@ import { getCurrentShiftKey, type ShiftKey } from "../lib/current-shift";
 import { db } from "../lib/db";
 import { appendAuditEvent, auditUser } from "../lib/audit";
 import type { TaskStatus } from "../lib/shift-tasks";
+import { generateTasksForShift } from "../lib/task-templates";
 import { inTransaction } from "../lib/transaction";
 
 export async function addTask(formData: { get(key: string): unknown }, access: OperatorAccess) {
@@ -204,16 +205,7 @@ export async function generateShiftChecklist(_fields: { get(key: string): unknow
     const shift = getCurrentShiftKey();
 
     await inTransaction(async connection => {
-        await connection.execute(
-            `INSERT INTO shift_tasks (
-                name, template_id, shift_date, shift_name, origin_shift_date, origin_shift_name
-             )
-             SELECT t.name, t.id, ?, ?, ?, ?
-             FROM task_templates AS t
-             WHERE t.shift_name = ? AND t.is_active = 1
-             ON DUPLICATE KEY UPDATE id = shift_tasks.id`,
-            [shift.date, shift.name, shift.date, shift.name, shift.name],
-        );
+        await generateTasksForShift(connection, shift);
         await appendAuditEvent(connection, {
             action: "tasks.checklist_generated", actor: auditUser(access),
             target: { type: "shift", id: `${shift.date} ${shift.name}` },

@@ -6,6 +6,7 @@ import {
 } from "./current-shift";
 import { db } from "./db";
 import { handOverUnfinishedTasks } from "./task-handovers";
+import { generateTasksForShift } from "./task-templates";
 interface SourceShift extends RowDataPacket {
     date: string;
     name: ShiftKey["name"];
@@ -57,23 +58,7 @@ export async function processShifts() {
             await handOverUnfinishedTasks(lockConnection, source, getNextShiftKey(source));
         }
 
-        await lockConnection.execute(
-            `INSERT INTO shift_tasks (
-         name, template_id, shift_date, shift_name,
-         origin_shift_date, origin_shift_name
-       )
-       SELECT t.name, t.id, ?, ?, ?, ?
-       FROM task_templates AS t
-       WHERE t.shift_name = ? AND t.is_active = 1
-       ON DUPLICATE KEY UPDATE id = shift_tasks.id`,
-            [
-                current.date,
-                current.name,
-                current.date,
-                current.name,
-                current.name,
-            ],
-        );
+        await generateTasksForShift(lockConnection, current);
     } finally {
         try {
             await lockConnection.execute(
