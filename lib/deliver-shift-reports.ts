@@ -51,7 +51,7 @@ async function deliverReport(connection: PoolConnection, shift: ShiftKey) {
     }
 
     const recipients = report.recipient_emails.split(",").map(email => email.trim()).filter(Boolean);
-    const format = defaultReportFormat;
+    const format = report.attachment_format ?? defaultReportFormat;
     let attachment;
     try {
         const snapshot = await buildReportSnapshot(shift, report, connection);

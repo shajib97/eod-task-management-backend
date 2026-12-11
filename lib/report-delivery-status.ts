@@ -14,6 +14,9 @@ interface ReportDeliveryRow extends RowDataPacket {
     requestedByEmail: string | null;
     requestedAtDhaka: string | null;
     sentAtDhaka: string | null;
+    verifiedAtDhaka: string | null;
+    attempts: number;
+    lastError: string | null;
     recipientEmails: string;
     reportSubject: string;
     reportBody: string;
@@ -30,6 +33,9 @@ export async function getReportDeliveryStatus(shift: ShiftKey) {
             report_subject AS reportSubject,
             IF(OCTET_LENGTH(report_body) <= ?, report_body, '') AS reportBody,
             attachment_format AS attachmentFormat,
+            d.attempts,
+            d.last_error AS lastError,
+            DATE_FORMAT(DATE_ADD(d.verified_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS verifiedAtDhaka,
             DATE_FORMAT(
                 DATE_ADD(requested_at, INTERVAL 6 HOUR),
                 '%d-%m-%Y %h:%i:%s %p'

@@ -14,7 +14,7 @@ type AuditAction =
     | "tasks.created" | "tasks.removed" | "tasks.status_changed" | "tasks.notes_changed" | "tasks.follow_up_changed" | "tasks.checklist_generated" | "tasks.handed_over"
     | "templates.created" | "templates.renamed" | "templates.status_changed" | "templates.schedule_changed"
     | "templates.holiday_saved" | "templates.holiday_removed"
-    | "reports.queued" | "reports.delivery"
+    | "reports.queued" | "reports.delivery" | "reports.reviewed"
     | "settings.report_email_changed" | "audit.viewed";
 
 type Role = "admin" | "operator";

@@ -53,6 +53,15 @@ export function getNextShiftKey(shift: ShiftKey): ShiftKey {
     };
 }
 
+export function getPreviousShiftKey(shift: ShiftKey): ShiftKey {
+    if (shift.name === "evening") return { date: shift.date, name: "morning" };
+    if (shift.name === "night") return { date: shift.date, name: "evening" };
+
+    const previousDate = new Date(`${shift.date}T00:00:00Z`);
+    previousDate.setUTCDate(previousDate.getUTCDate() - 1);
+    return { date: previousDate.toISOString().slice(0, 10), name: "night" };
+}
+
 export function getShiftEndUtc(shift: ShiftKey) {
     const end = new Date(`${shift.date}T00:00:00Z`);
     // Dhaka shifts end at 15:00, 22:00, and 08:00 the following day.

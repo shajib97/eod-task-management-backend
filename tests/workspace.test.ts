@@ -53,7 +53,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "schema/005-task-follow-up.sql",
         "schema/006-task-timing.sql",
         "schema/007-checklist-schedules.sql", "schema/008-report-exceptions.sql", "schema/009-session-revocation.sql",
-        "schema/010-shift-task-removal.sql",
+        "schema/010-shift-task-removal.sql", "schema/011-report-recovery.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -347,10 +347,18 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(saved.tasks[0].notes, notes);
 
     const scheduled = { date: "2020-01-02", name: "night" } as const;
-    const { queueShiftReport } = await import("../lib/queue-shift-report");
+    const { prepareScheduledReports } = await import("../lib/queue-shift-report");
+    const { getNextShiftKey } = await import("../lib/current-shift");
     const { deliverShiftReports } = await import("../lib/deliver-shift-reports");
-    assert.deepEqual(await queueShiftReport(scheduled, []), { queued: true });
-    assert.deepEqual(await queueShiftReport(scheduled, []), { queued: false });
+    async function setReportCursor(shift: { date: string; name: string }) {
+        await setup.execute("UPDATE email_report_settings SET next_report_date = ?, next_report_shift = ? WHERE id = 1", [shift.date, shift.name]);
+    }
+    async function prepareOneReport(shift: Parameters<typeof getNextShiftKey>[0]) {
+        await setReportCursor(shift);
+        return prepareScheduledReports(getNextShiftKey(shift));
+    }
+    assert.deepEqual(await prepareOneReport(scheduled), { queued: 1, existing: 0, failed: 0 });
+    assert.deepEqual(await prepareOneReport(scheduled), { queued: 0, existing: 1, failed: 0 });
     const scheduledLock = shiftReportLockName(scheduled);
     await setup.query("SELECT GET_LOCK(?, 0)", [scheduledLock]);
     try {
@@ -364,9 +372,18 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     await deliverShiftReports();
     const [[recovered]] = await setup.query<mysql.RowDataPacket[]>("SELECT delivery_status FROM shift_report_deliveries WHERE shift_date = ?", [scheduled.date]);
     assert.equal(recovered.delivery_status, "Uncertain");
+    const review = { date: scheduled.date, shift: scheduled.name, attempts: "0", decision: "delivered", confirmed: "yes" };
+    assert.equal((await api("/reports/review", officer, review)).status, 403);
+    assert.equal((await (await api("/reports/review", admin, { ...review, confirmed: "" })).json()).status, "review-confirm");
+    assert.equal((await (await api("/reports/review", admin, { ...review, attempts: "1" })).json()).status, "review-stale");
+    assert.equal((await (await api("/reports/review", admin, review)).json()).status, "reviewed-delivered");
+    const verified = await (await api(`/reports/delivery?date=${scheduled.date}&shift=${scheduled.name}`, admin)).json();
+    assert.equal(verified.deliveryStatus, "Sent");
+    assert.equal(verified.sentAtDhaka, null, "A manual verification must not fabricate an SMTP timestamp");
+    assert.ok(verified.verifiedAtDhaka);
 
     const queued = { date: "2020-01-03", name: "night" } as const;
-    assert.deepEqual(await queueShiftReport(queued, []), { queued: true });
+    assert.deepEqual(await prepareOneReport(queued), { queued: 1, existing: 0, failed: 0 });
     await api("/settings/email", admin, { recipientEmails: "updated@example.test", automaticReports: "off" });
     const manualQueued = { date: queued.date, shift: queued.name };
     assert.equal((await (await api("/reports/send", officer, manualQueued)).json()).status, "sent");
@@ -381,10 +398,52 @@ test("invitation-only access, account throttling, workspace writes, report deliv
 
     const workerReport = { date: "2020-01-04", name: "night" } as const;
     assert.equal((await api("/settings/email", admin, { recipientEmails: "updated@example.test", automaticReports: "on" })).status, 200);
-    assert.deepEqual(await queueShiftReport(workerReport, []), { queued: true });
+    assert.deepEqual(await prepareOneReport(workerReport), { queued: 1, existing: 0, failed: 0 });
     await deliverShiftReports();
     assert.equal(delivered.at(-1)?.attachments?.[0]?.filename, "eod-shift-report-2020-01-04-night.pdf");
     assert.deepEqual(delivered.at(-1)?.to, ["updated@example.test"]);
+    const retryReport = { date: "2020-01-07", name: "evening" } as const;
+    assert.deepEqual(await prepareOneReport(retryReport), { queued: 1, existing: 0, failed: 0 });
+    await setup.execute(
+        `UPDATE shift_report_deliveries SET delivery_status = 'Uncertain', attempts = 1, attachment_format = 'xlsx'
+         WHERE shift_date = ? AND shift_name = ?`,
+        [retryReport.date, retryReport.name],
+    );
+    const beforeRetry = delivered.length;
+    await deliverShiftReports();
+    assert.equal(delivered.length, beforeRetry);
+    assert.equal((await (await api("/reports/review", admin, {
+        date: retryReport.date, shift: retryReport.name, attempts: "1", decision: "retry", confirmed: "yes",
+    })).json()).status, "reviewed-queued");
+    await deliverShiftReports();
+    assert.equal(delivered.length, beforeRetry + 1);
+    assert.match(delivered.at(-1)?.attachments?.[0]?.filename ?? "", /\.xlsx$/);
+
+    const expectedDates = ["2020-02-04 night", "2020-02-05 morning", "2020-02-05 evening", "2020-02-05 night"];
+    const interruptedAt = { date: "2020-02-04", name: "night" } as const;
+    const resumedAt = { date: "2020-02-06", name: "morning" } as const;
+    const oversizedTasks = Array.from({ length: maxReportTasks + 1 }, (_, index) => `Report task ${index + 1}`);
+    await setup.execute(
+        `INSERT INTO shift_tasks (name, shift_date, shift_name, status)
+         VALUES ${oversizedTasks.map(() => "(?, ?, ?, 'Completed')").join(", ")}`,
+        oversizedTasks.flatMap(name => [name, interruptedAt.date, interruptedAt.name]),
+    );
+    await setReportCursor(interruptedAt);
+    const firstMissedLock = shiftReportLockName(interruptedAt);
+    await setup.query("SELECT GET_LOCK(?, 0)", [firstMissedLock]);
+    try {
+        assert.equal((await prepareScheduledReports(resumedAt)).queued, 0);
+    } finally {
+        await setup.query("SELECT RELEASE_LOCK(?)", [firstMissedLock]);
+    }
+    assert.deepEqual(await prepareScheduledReports(resumedAt), { queued: expectedDates.length - 1, existing: 0, failed: 1 });
+    assert.deepEqual(await prepareScheduledReports(resumedAt), { queued: 0, existing: 0, failed: 0 });
+    const [missed] = await setup.execute<mysql.RowDataPacket[]>(
+        `SELECT CONCAT(DATE_FORMAT(shift_date, '%Y-%m-%d'), ' ', shift_name) AS shiftKey, delivery_status FROM shift_report_deliveries
+         WHERE shift_date BETWEEN '2020-02-04' AND '2020-02-06' ORDER BY id`,
+    );
+    assert.deepEqual(missed.map(row => row.shiftKey), expectedDates);
+    assert.equal(missed[0].delivery_status, "Failed");
 
     const legacyReport = { date: "2020-01-05", shift: "night" };
     const legacyQuery = new URLSearchParams(legacyReport);
@@ -452,6 +511,8 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const { items: reportEvents }: AuditPage = await (await api("/audit-events?category=reports", admin)).json();
     assert.ok(reportEvents.some(event => event.action === "reports.queued" && event.actorService === "report-worker"));
     assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "uncertain"));
+    assert.ok(reportEvents.some(event => event.action === "reports.reviewed" && event.actorEmail === adminEmail &&
+        event.details.decision === "retry"));
     assert.ok(reportEvents.some(event => event.action === "reports.delivery" && event.outcome === "success" &&
         event.actorEmail === officerEmail && event.details.format === "xlsx"));
     const [workerSuccess, workerStart] = reportEvents.filter(event =>
@@ -590,7 +651,6 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(reopened.completedAtDhaka, null);
     assert.equal((await saveFollowUp({ ...fields, revision: String(reopened.followUpRevision) })).success, true);
 
-    const { getNextShiftKey } = await import("../lib/current-shift");
     const { handOverUnfinishedTasks } = await import("../lib/task-handovers");
     const nextShift = getNextShiftKey(shift);
     const connection = await db.getConnection();

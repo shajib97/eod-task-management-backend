@@ -17,7 +17,9 @@ interface SettingsRow extends RowDataPacket {
     recipientEmails: string;
 }
 
-export async function sendSelectedShiftReport(formData: { get(key: string): unknown }, access: OperatorAccess) {
+type Fields = { get(key: string): unknown };
+
+function readShift(formData: Fields): ShiftKey | null {
     const date = formData.get("date");
     const name = formData.get("shift");
 
@@ -28,7 +30,7 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
             name !== "evening" &&
             name !== "night")
     ) {
-        return { status: "invalid" } as const;
+        return null;
     }
 
     const parsedDate = new Date(`${date}T00:00:00Z`);
@@ -38,10 +40,16 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
         Number.isNaN(parsedDate.getTime()) ||
         parsedDate.toISOString().slice(0, 10) !== date
     ) {
-        return { status: "invalid" } as const;
+        return null;
     }
 
-    const shift: ShiftKey = { date, name };
+    return { date, name };
+}
+
+export async function sendSelectedShiftReport(formData: Fields, access: OperatorAccess) {
+    const shift = readShift(formData);
+    if (!shift) return { status: "invalid" } as const;
+    const { date, name } = shift;
     const format = formData.get("format") ?? defaultReportFormat;
     const revision = formData.get("revision");
     if (!isReportFormat(format)) return { shift, status: "invalid-format" };
@@ -67,7 +75,7 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
             if (existing?.delivery_status === "Sent") return "already-sent";
             if (existing && existing.delivery_status !== "Pending") return "review";
 
-            // Pending rows have never been sent. Preserve the saved snapshot and its recipients.
+            // Pending rows are queued for an initial attempt or an admin-approved retry.
             let recipientEmails = existing?.recipient_emails;
             if (recipientEmails === undefined) {
                 const [[settings]] = await connection.execute<SettingsRow[]>(
@@ -169,6 +177,49 @@ export async function sendSelectedShiftReport(formData: { get(key: string): unkn
         if (error instanceof RequestError && error.status === 413) return { shift, status: "too-large" };
         console.error("Manual shift report submission failed:", error instanceof Error ? error.message : error);
         return { shift, status: "failed" };
+    } finally {
+        connection.release();
+    }
+}
+
+export async function reviewShiftReport(formData: Fields, access: OperatorAccess) {
+    const shift = readShift(formData);
+    if (!shift) return { status: "invalid" } as const;
+    const decision = formData.get("decision");
+    const attempts = formData.get("attempts");
+    if ((decision !== "delivered" && decision !== "retry") ||
+        formData.get("confirmed") !== "yes" ||
+        typeof attempts !== "string" || !/^\d{1,10}$/.test(attempts)) {
+        return { shift, status: "review-confirm" } as const;
+    }
+
+    const connection = await db.getConnection();
+    try {
+        const status = await withShiftReportLock(connection, shift, () => inTransaction(async () => {
+            const [[delivery]] = await connection.execute<(RowDataPacket & { id: number; delivery_status: string; attempts: number })[]>(
+                `SELECT id, delivery_status, attempts FROM shift_report_deliveries
+                 WHERE shift_date = ? AND shift_name = ? FOR UPDATE`,
+                [shift.date, shift.name],
+            );
+            if (delivery?.delivery_status !== "Uncertain" || delivery.attempts !== Number(attempts)) {
+                return "review-stale";
+            }
+
+            const delivered = decision === "delivered";
+            await connection.execute(
+                `UPDATE shift_report_deliveries
+                 SET delivery_status = ?, verified_at = IF(?, UTC_TIMESTAMP(), NULL), last_error = NULL
+                 WHERE id = ?`,
+                [delivered ? "Sent" : "Pending", delivered, delivery.id],
+            );
+            await appendAuditEvent(connection, {
+                action: "reports.reviewed", actor: auditUser(access),
+                target: { type: "report", id: `${shift.date} ${shift.name}` },
+                details: { decision, attempts: delivery.attempts },
+            });
+            return delivered ? "reviewed-delivered" : "reviewed-queued";
+        }, connection));
+        return { shift, status: status ?? "busy" };
     } finally {
         connection.release();
     }

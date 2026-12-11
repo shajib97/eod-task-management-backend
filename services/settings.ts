@@ -2,6 +2,7 @@ import type { RowDataPacket } from "mysql2/promise";
 import { appendAuditEvent, auditUser } from "../lib/audit";
 import type { OperatorAccess } from "../lib/permissions";
 import { inTransaction } from "../lib/transaction";
+import { getCurrentShiftKey } from "../lib/current-shift";
 
 interface SettingsRow extends RowDataPacket {
     enabled: number;
@@ -61,6 +62,13 @@ export async function saveEmailReportSettings(formData: { get(key: string): unkn
              ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), recipient_emails = VALUES(recipient_emails)`,
             [nextEnabled, nextRecipients],
         );
+        if (previousEnabled !== nextEnabled) {
+            const start = nextEnabled ? getCurrentShiftKey() : null;
+            await connection.execute(
+                "UPDATE email_report_settings SET next_report_date = ?, next_report_shift = ? WHERE id = 1",
+                [start?.date ?? null, start?.name ?? null],
+            );
+        }
         await appendAuditEvent(connection, {
             action: "settings.report_email_changed", actor: auditUser(access),
             target: { type: "settings", id: "report_email" },

@@ -14,6 +14,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Tasks, checklists, statuses, notes, follow-up, and removal | `GET /api/workspace/tasks`, `GET /api/workspace/tasks/assignees`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes,follow-up,remove}` | Operator or admin |
 | History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
 | Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/{delivery,snapshot,file}`, `POST /api/workspace/reports/send` | Operator or admin |
+| Review uncertain report deliveries | `POST /api/workspace/reports/review` | Admin |
 | Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
 | Task templates and holiday calendar | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name,schedule}`, `GET` and `POST /api/workspace/templates/holidays`, `POST /api/workspace/templates/holidays/remove` | Admin |
 | Report recipients | `GET` and `POST /api/workspace/settings/email` | Admin |
@@ -66,6 +67,8 @@ Migration [`009-session-revocation.sql`](schema/009-session-revocation.sql) reco
 
 Migration [`010-shift-task-removal.sql`](schema/010-shift-task-removal.sql) adds a removal timestamp to shift tasks. Apply it before starting the updated backend and report or handover workers.
 
+Migration [`011-report-recovery.sql`](schema/011-report-recovery.sql) stores the next report shift and manual delivery verification time. Apply it before restarting the backend or report worker.
+
 ## Task ownership and blockers
 
 - Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
@@ -110,7 +113,9 @@ npm run jobs:reports
 npm run jobs:reports -- --send
 ```
 
-The handover job transfers pending work from ended shifts. The report job prepares the previous shift's report when Automatic reports is enabled in Settings. Manual sends and the delivery worker take a lock for the individual shift. An operator can manually send a pending report using its saved content and recipients. Stop the old backend and report worker before switching to this locking scheme. The `--send` flag also attempts queued deliveries. The web app still processes shifts when the workspace syncs and sends selected reports through the Reports page.
+The handover job transfers pending work from ended shifts. The report job prepares up to 12 closed shifts per run while Automatic reports is enabled. It saves each report and the position for the next run together, so a stopped worker can resume in shift order. On upgrade, it starts with the most recently closed shift. Re-enabling automatic reports starts with the shift in progress. Keep the handover job scheduled at shift boundaries. Manual sends and the delivery worker take a lock for the individual shift. The `--send` flag also attempts queued deliveries.
+
+Admins can review an uncertain delivery on the Reports page. Verify the outcome for every original recipient before recording delivery or authorizing a retry. An authorized retry uses the saved report and recipients. The worker also preserves the attachment format of the previous attempt. Operators can still send a pending report manually while automatic reports are off.
 
 Each report accepts up to 500 tasks and 512 KiB of input. PDF and Excel files are limited to 10 MiB, with at most two concurrent renders per backend process. If the previous shift exceeds the input budget, the report worker can still deliver other queued reports.
 
