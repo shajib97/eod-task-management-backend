@@ -37,7 +37,7 @@ async function renderPdf(report: ReportSnapshot) {
     } else {
         const totals = reportSummary(report.tasks);
         pdf.fillColor("#172033").text(
-            `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`,
+            `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`,
         );
         pdf.moveDown();
         if (!report.tasks.length) pdf.text("No tasks recorded for this shift.");
@@ -47,6 +47,7 @@ async function renderPdf(report: ReportSnapshot) {
             const info = [
                 task.reportStatus,
                 task.carriedIn ? "Received from an earlier shift" : "",
+                task.startedAtDhaka ? `Started: ${task.startedAtDhaka}` : "",
                 task.completedAtDhaka ? `Completed: ${task.completedAtDhaka}` : "",
                 task.nextShiftDate && task.nextShiftName ? `Handed to: ${reportDestination(task)}` : "",
             ].filter(Boolean);
@@ -70,7 +71,8 @@ function textCell(value: string, styles: Omit<CellObject, "value" | "type"> = {}
 
 const columns = [
     { label: "Task ID", width: 10 }, { label: "Task", width: 36 }, { label: "Status", width: 16 },
-    { label: "Origin", width: 17 }, { label: "Completed at (Dhaka)", width: 26 }, { label: "Handed to", width: 23 },
+    { label: "Origin", width: 17 }, { label: "Started at (Dhaka)", width: 26 },
+    { label: "Completed at (Dhaka)", width: 26 }, { label: "Handed to", width: 23 },
     { label: "Owner", width: 30 }, { label: "Due (Dhaka)", width: 22 },
     { label: "Blocker", width: 45 }, { label: "Ticket", width: 22 }, { label: "Notes", width: 64 },
 ];
@@ -88,7 +90,7 @@ function renderWorkbook(report: ReportSnapshot) {
     } else {
         const totals = reportSummary(report.tasks);
         rows.push(
-            [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`, { columnSpan: columns.length })],
+            [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`, { columnSpan: columns.length })],
             columns.map(({ label }) => textCell(label, { fontWeight: "bold", backgroundColor: "#e8eef5", height: 20 })),
         );
         if (!report.tasks.length) rows.push([textCell("No tasks recorded for this shift.", { columnSpan: columns.length })]);
@@ -98,6 +100,7 @@ function renderWorkbook(report: ReportSnapshot) {
                 textCell(task.name, { wrap: true, alignVertical: "top" }),
                 textCell(task.reportStatus),
                 textCell(task.carriedIn ? "Earlier shift" : "Current shift"),
+                textCell(task.startedAtDhaka ?? ""),
                 textCell(task.completedAtDhaka ?? ""),
                 textCell(reportDestination(task)),
                 textCell(task.ownerEmail ?? ""),

@@ -33,6 +33,7 @@ type Fields = { get(key: string): unknown };
 
 interface LockedTask extends RowDataPacket {
     status: TaskStatus;
+    hasStarted: number;
     ownerId: string | null;
     dueAtDhaka: string | null;
     blockerReason: string | null;
@@ -42,7 +43,7 @@ interface LockedTask extends RowDataPacket {
 
 async function lockCurrentTask(connection: PoolConnection, id: number, shift: ShiftKey) {
     const [[task]] = await connection.execute<LockedTask[]>(
-        `SELECT status, owner_user_id AS ownerId,
+        `SELECT status, (started_at IS NOT NULL) AS hasStarted, owner_user_id AS ownerId,
                 DATE_FORMAT(DATE_ADD(due_at, INTERVAL 6 HOUR), '%Y-%m-%dT%H:%i') AS dueAtDhaka,
                 blocker_reason AS blockerReason, blocker_ticket AS blockerTicket,
                 follow_up_revision AS revision
@@ -62,6 +63,7 @@ function taskId(value: unknown) {
 
 async function recordStatusChange(
     connection: PoolConnection, access: OperatorAccess, shift: ShiftKey, id: number, from: TaskStatus, to: TaskStatus,
+    startRecorded = false,
 ) {
     await connection.execute(
         `INSERT INTO task_status_history (
@@ -71,7 +73,7 @@ async function recordStatusChange(
     );
     await appendAuditEvent(connection, {
         action: "tasks.status_changed", actor: auditUser(access), target: { type: "task", id },
-        details: { from, to, shiftDate: shift.date, shift: shift.name },
+        details: { from, to, startRecorded, shiftDate: shift.date, shift: shift.name },
     });
 }
 
@@ -79,22 +81,32 @@ export async function updateTaskStatus(formData: Fields, access: OperatorAccess)
     const id = taskId(formData.get("id"));
     const status = formData.get("status");
     if (!id) throw new RequestError(400, "Invalid task ID.");
-    if (status !== "Pending" && status !== "Completed") throw new RequestError(400, "Invalid task status.");
+    if (status !== "Pending" && status !== "In progress" && status !== "Completed") {
+        throw new RequestError(400, "Invalid task status.");
+    }
 
     await inTransaction(async connection => {
         const shift = getCurrentShiftKey();
         const task = await lockCurrentTask(connection, id, shift);
         if (!task) throw new RequestError(400, "This task is no longer in the current shift. Refresh the page.");
         if (task.status === status) return;
+        if (status === "Completed" && !task.hasStarted) {
+            throw new RequestError(409, "Start this task before marking it complete.");
+        }
+        if (status === "In progress" && task.status === "Completed") {
+            throw new RequestError(409, "Reopen this completed task before resuming work.");
+        }
 
         await connection.execute(
             `UPDATE shift_tasks
-             SET status = ?, completed_at = IF(? = 'Completed', UTC_TIMESTAMP(), NULL),
+             SET status = ?,
+                 started_at = IF(? = 'In progress', COALESCE(started_at, UTC_TIMESTAMP()), started_at),
+                 completed_at = IF(? = 'Completed', UTC_TIMESTAMP(), NULL),
                  blocker_reason = NULL, blocker_ticket = NULL, follow_up_revision = follow_up_revision + 1
              WHERE id = ?`,
-            [status, status, id],
+            [status, status, status, id],
         );
-        await recordStatusChange(connection, access, shift, id, task.status, status);
+        await recordStatusChange(connection, access, shift, id, task.status, status, status === "In progress" && !task.hasStarted);
     });
 }
 
@@ -157,7 +169,8 @@ export async function updateTaskFollowUp(formData: Fields, access: OperatorAcces
             }
         }
 
-        const status = blocked ? "Blocked" : task.status === "Blocked" ? "Pending" : task.status;
+        const statusBeforeBlock = task.hasStarted ? "In progress" : "Pending";
+        const status = blocked ? "Blocked" : task.status === "Blocked" ? statusBeforeBlock : task.status;
         const dueChanged = (dueAtDhaka || null) !== task.dueAtDhaka;
         const blockerChanged = reason !== task.blockerReason || ticket !== task.blockerTicket;
         if (!ownerChanged && !dueChanged && !blockerChanged && status === task.status) {

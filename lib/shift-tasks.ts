@@ -1,7 +1,7 @@
 import type { RowDataPacket } from "mysql2";
 import { db } from "./db";
 
-export type TaskStatus = "Pending" | "Completed" | "Blocked";
+export type TaskStatus = "Pending" | "In progress" | "Blocked" | "Completed";
 
 interface ShiftTask extends RowDataPacket {
     id: number;
@@ -9,6 +9,7 @@ interface ShiftTask extends RowDataPacket {
     notes: string | null;
     status: TaskStatus;
     carriedOver: number;
+    startedAtDhaka: string | null;
     completedAtDhaka: string | null;
     ownerId: string | null;
     ownerEmail: string | null;
@@ -34,6 +35,7 @@ export async function getShiftTasks(date: string, shiftName: string) {
             t.blocker_reason AS blockerReason,
             t.blocker_ticket AS blockerTicket,
             t.follow_up_revision AS followUpRevision,
+            DATE_FORMAT(DATE_ADD(t.started_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS startedAtDhaka,
             DATE_FORMAT(
                 DATE_ADD(t.completed_at, INTERVAL 6 HOUR),
                 '%d-%m-%Y %h:%i:%s %p'

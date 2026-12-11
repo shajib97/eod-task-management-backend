@@ -31,6 +31,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         "better-auth-schema.sql", "schema/001-workspace.sql", "schema/002-auth-rate-limit.sql",
         "schema/003-audit-events.sql", "schema/004-report-attachments.sql",
         "schema/005-task-follow-up.sql",
+        "schema/006-task-timing.sql",
     ]) {
         await setup.query(await readFile(new URL("../" + path, import.meta.url), "utf8"));
     }
@@ -199,9 +200,29 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.deepEqual(await (await api("/tasks", officer, { name: "  " })).json(), { status: "invalid" });
 
     const shift = await (await api("/shifts/current", officer)).json();
+    const currentTasksUrl = `/tasks?date=${shift.date}&shift=${shift.name}`;
     assert.equal((await api("/tasks", officer, { name: "Audit task" })).status, 204);
-    const [task] = await (await api(`/tasks?date=${shift.date}&shift=${shift.name}`, officer)).json();
-    assert.equal((await api("/tasks/status", officer, { id: String(task.id), status: "Completed" })).status, 204);
+    const [task] = await (await api(currentTasksUrl, officer)).json();
+    assert.equal(task.startedAtDhaka, null);
+    assert.equal(task.completedAtDhaka, null);
+    const setStatus = (cookie: string, id: number, status: string) => api("/tasks/status", cookie, { id: String(id), status });
+    assert.equal((await setStatus(officer, task.id, "Completed")).status, 409);
+    assert.equal((await setStatus(officer, task.id, "In progress")).status, 204);
+    const [started] = await (await api(currentTasksUrl, officer)).json();
+    assert.equal(started.status, "In progress");
+    assert.match(started.startedAtDhaka, /^\d{2}-\d{2}-\d{4} \d{2}:\d{2}:\d{2} [AP]M$/);
+    assert.equal(started.completedAtDhaka, null);
+    assert.equal((await setStatus(officer, task.id, "In progress")).status, 204);
+    assert.equal((await setStatus(officer, task.id, "Completed")).status, 204);
+    const [completed] = await (await api(currentTasksUrl, officer)).json();
+    assert.equal(completed.status, "Completed");
+    assert.equal(completed.startedAtDhaka, started.startedAtDhaka);
+    assert.match(completed.completedAtDhaka, /^\d{2}-\d{2}-\d{4} \d{2}:\d{2}:\d{2} [AP]M$/);
+    const [[timing]] = await setup.execute<mysql.RowDataPacket[]>(
+        "SELECT TIMESTAMPDIFF(SECOND, started_at, completed_at) AS elapsed FROM shift_tasks WHERE id = ?", [task.id],
+    );
+    assert.ok(typeof timing.elapsed === "number" && timing.elapsed >= 0);
+    assert.equal((await setStatus(officer, task.id, "In progress")).status, 409);
     const [audit] = await (await api("/task-history", officer)).json();
     assert.equal(audit.changedByEmail, "officer@example.test");
     const note = "Private task note excluded from the audit log";
@@ -236,6 +257,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal((await request(`/api/workspace/reports/file?${reportQuery}&format=pdf`)).status, 401);
     assert.equal((await api(`/reports/file?${reportQuery}&format=csv`, officer)).status, 400);
     const preview = await (await api(`/reports/snapshot?${reportQuery}`, officer)).json();
+    assert.equal(preview.tasks[0].startedAtDhaka, undefined, "A historical completion has no invented start time");
     const pdf = await api(`/reports/file?${reportQuery}&format=pdf&view=inline&revision=${preview.revision}`, officer);
     assert.equal(pdf.status, 200);
     assert.equal(pdf.headers.get("content-type"), "application/pdf");
@@ -500,6 +522,8 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(workbook.status, 200);
     const workbookText = excelCells(new Uint8Array(await workbook.arrayBuffer()));
     assert.ok(workbookText.includes(ticket) && workbookText.includes(reason) && workbookText.includes(adminEmail));
+    assert.ok(workbookText.includes(completed.startedAtDhaka) && workbookText.includes(completed.completedAtDhaka));
+    assert.ok(followUpLog.items.some(event => event.targetId === String(task.id) && event.details.to === "In progress" && event.details.startRecorded === true));
 
     const unblocked = { ...fields, revision: String(blockedTask.followUpRevision), blocked: null };
     assert.equal((await saveFollowUp(unblocked)).success, true);
@@ -507,15 +531,27 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(pendingTask.status, "Pending");
     assert.equal(pendingTask.blockerTicket, null);
     assert.equal((await saveFollowUp({ ...fields, revision: String(pendingTask.followUpRevision), blockerReason: "" })).success, true);
-    assert.equal((await api("/tasks/status", freshOfficer, { id: fields.id, status: "Completed" })).status, 204);
+    assert.equal((await setStatus(freshOfficer, followUp.id, "In progress")).status, 204);
+    const startedFollowUp = await readFollowUp();
+    assert.equal(startedFollowUp.blockerTicket, null);
+    assert.ok(startedFollowUp.startedAtDhaka);
+    assert.equal((await saveFollowUp({ ...fields, revision: String(startedFollowUp.followUpRevision) })).success, true);
+    const blockedAfterStart = await readFollowUp();
+    assert.equal(blockedAfterStart.startedAtDhaka, startedFollowUp.startedAtDhaka);
+    assert.equal((await saveFollowUp({ ...unblocked, revision: String(blockedAfterStart.followUpRevision) })).success, true);
+    assert.equal((await readFollowUp()).status, "In progress");
+    assert.equal((await setStatus(freshOfficer, followUp.id, "Completed")).status, 204);
     const completedFollowUp = await readFollowUp();
     assert.equal(completedFollowUp.status, "Completed");
     assert.equal(completedFollowUp.isOverdue, 0);
     assert.equal(completedFollowUp.blockerTicket, null);
     assert.equal(completedFollowUp.ownerId, owner.id);
     assert.equal((await saveFollowUp({ ...fields, revision: String(completedFollowUp.followUpRevision) })).success, false);
-    assert.equal((await api("/tasks/status", freshOfficer, { id: fields.id, status: "Pending" })).status, 204);
-    assert.equal((await saveFollowUp({ ...fields, revision: String((await readFollowUp()).followUpRevision) })).success, true);
+    assert.equal((await setStatus(freshOfficer, followUp.id, "Pending")).status, 204);
+    const reopened = await readFollowUp();
+    assert.equal(reopened.startedAtDhaka, startedFollowUp.startedAtDhaka);
+    assert.equal(reopened.completedAtDhaka, null);
+    assert.equal((await saveFollowUp({ ...fields, revision: String(reopened.followUpRevision) })).success, true);
 
     const { getNextShiftKey } = await import("../lib/current-shift");
     const { handOverUnfinishedTasks } = await import("../lib/task-handovers");
@@ -533,10 +569,11 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(received.ownerId, owner.id);
     assert.equal(received.dueAtDhaka, fields.dueAtDhaka);
     assert.equal(received.blockerTicket, ticket);
+    assert.equal(received.startedAtDhaka, startedFollowUp.startedAtDhaka);
     const transitions = (await (await api("/task-history", freshOfficer)).json())
         .filter((entry: { taskId: number }) => entry.taskId === followUp.id)
         .map((entry: { newStatus: string }) => entry.newStatus);
-    assert.deepEqual(transitions, ["Blocked", "Pending", "Completed", "Blocked", "Pending", "Blocked"]);
+    assert.deepEqual(transitions, ["Blocked", "Pending", "Completed", "In progress", "Blocked", "In progress", "Blocked", "Pending", "Blocked"]);
 
     const browserSignIn = await request("/api/auth/sign-in/email", {
         body: { email: officerEmail, password: newPassword, rememberMe: false },

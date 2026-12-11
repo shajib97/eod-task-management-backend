@@ -58,11 +58,14 @@ Migration `004` adds the structured report snapshot and delivery format to `shif
 
 Migration [`005-task-follow-up.sql`](schema/005-task-follow-up.sql) adds task owner, due time, blocker details, and the Blocked status to the task and status history tables. Apply it before restarting the backend and handover worker.
 
+Migration [`006-task-timing.sql`](schema/006-task-timing.sql) adds the start timestamp and In progress status. Existing completion timestamps and task history are preserved.
+
 ## Task ownership and blockers
 
 - Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
-- Due times use the Dhaka clock on input and display and are stored in UTC. A due task is flagged overdue until completed. Blocking requires a reason or an incident ticket. Unblocking returns the task to Pending.
+- Due times use the Dhaka clock on input and display and are stored in UTC. A due task is flagged overdue until completed. Blocking requires a reason or an incident ticket. Unblocking returns a started task to In progress and an unstarted task to Pending.
 - Follow-up edits check a task revision before writing. Blocked tasks move into the next shift with their owner, due time, and blocker intact. Status changes enter Task History. Follow-up changes enter the Audit Log with actor and change metadata.
+- Start task records the first start time and moves the task to In progress. Mark complete records completion after work has started. A task keeps its first start through blockers, handovers, and reopening. Reopening clears the active completion time and leaves previous completions in Task History. The UI and report files display Dhaka time.
 
 ## Report files
 

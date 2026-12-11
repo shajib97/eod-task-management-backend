@@ -17,6 +17,7 @@ export interface ReportTask {
     notes: string | null;
     reportStatus: ShiftReportTask["reportStatus"];
     carriedIn: number;
+    startedAtDhaka?: string | null;
     completedAtDhaka: string | null;
     nextShiftDate: string | null;
     nextShiftName: ShiftKey["name"] | null;
@@ -52,6 +53,7 @@ export function reportSummary(tasks: ReportTask[]) {
         total: tasks.length,
         completed: tasks.filter(task => task.reportStatus === "Completed").length,
         pending: tasks.filter(task => task.reportStatus === "Pending").length,
+        inProgress: tasks.filter(task => task.reportStatus === "In progress").length,
         blocked: tasks.filter(task => task.reportStatus === "Blocked").length,
         handedOver: tasks.filter(task => task.reportStatus === "Handed over").length,
     };
@@ -67,6 +69,7 @@ export async function buildReportSnapshot(shift: ShiftKey, saved?: SavedReport, 
     const tasks = taskRows?.map(task => ({
         id: task.id, name: task.name, notes: task.notes, reportStatus: task.reportStatus,
         carriedIn: task.carriedIn, completedAtDhaka: task.completedAtDhaka,
+        startedAtDhaka: task.startedAtDhaka ?? undefined,
         nextShiftDate: task.nextShiftDate, nextShiftName: task.nextShiftName,
         ownerEmail: task.ownerEmail ?? undefined, dueAtDhaka: task.dueAtDhaka ?? undefined,
         blockerReason: task.blockerReason ?? undefined, blockerTicket: task.blockerTicket ?? undefined,
@@ -109,12 +112,14 @@ export function reportText(shift: ShiftKey, tasks: ReportTask[], submittedBy?: s
         `Total tasks: ${summary.total}`,
         `Completed: ${summary.completed}`,
         `Pending: ${summary.pending}`,
+        `In progress: ${summary.inProgress}`,
         `Blocked: ${summary.blocked}`,
         `Handed over: ${summary.handedOver}`,
     ];
     if (!tasks.length) lines.push("", "No tasks recorded for this shift.");
     for (const task of tasks) {
         lines.push("", `${task.name} \u2014 ${task.reportStatus}`);
+        if (task.startedAtDhaka) lines.push(`Started: ${task.startedAtDhaka} (Dhaka)`);
         if (task.completedAtDhaka) lines.push(`Completed: ${task.completedAtDhaka} (Dhaka)`);
         const destination = reportDestination(task);
         if (destination) lines.push(`Handed to: ${destination}`);

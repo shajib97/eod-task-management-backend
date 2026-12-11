@@ -9,6 +9,7 @@ export interface ShiftReportTask extends RowDataPacket {
     notes: string | null;
     reportStatus: TaskStatus | "Handed over";
     carriedIn: number;
+    startedAtDhaka: string | null;
     completedAtDhaka: string | null;
     nextShiftDate: string | null;
     nextShiftName: ShiftKey["name"] | null;
@@ -33,6 +34,7 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
                   AND incoming.to_shift_date = ?
                   AND incoming.to_shift_name = ?
             ) AS carriedIn,
+            DATE_FORMAT(DATE_ADD(t.started_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS startedAtDhaka,
             DATE_FORMAT(
                 DATE_ADD(t.completed_at, INTERVAL 6 HOUR),
                 '%d-%m-%Y %h:%i:%s %p'
@@ -62,6 +64,7 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
                   AND incoming.to_shift_date = ?
                   AND incoming.to_shift_name = ?
             ) AS carriedIn,
+            DATE_FORMAT(DATE_ADD(t.started_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS startedAtDhaka,
             NULL AS completedAtDhaka,
             DATE_FORMAT(
                 outgoing.to_shift_date,
