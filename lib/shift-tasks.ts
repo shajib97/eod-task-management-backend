@@ -52,7 +52,7 @@ export async function getShiftTasks(date: string, shiftName: string) {
          WHERE t.shift_date = ?
            AND t.shift_name = ?
          ORDER BY
-             CASE WHEN t.shift_name = 'morning' AND t.origin_shift_name = t.shift_name
+             CASE WHEN t.shift_name IN ('morning', 'evening') AND t.origin_shift_name = t.shift_name
                        AND t.origin_shift_date = t.shift_date THEN t.template_id END,
              t.id`,
         [date, shiftName]

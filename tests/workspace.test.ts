@@ -595,8 +595,30 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.ok(dailyTemplate);
     assert.equal(dailyTemplate.scheduleMode, "daily");
     const { generateTasksForShift } = await import("../lib/task-templates");
+
+    const evening = { date: "2032-02-28", name: "evening" } as const;
+    const eveningNames = ["Zebra fixture", "Albatross fixture"];
+    for (const name of eveningNames) {
+        assert.equal((await api("/templates", admin, { name, shift: evening.name })).status, 204);
+    }
+    const eveningTemplates: { id: number; name: string; shift_name: string }[] =
+        await (await api("/templates", admin)).json();
+    const eveningChecklist = eveningTemplates.filter(template => template.shift_name === evening.name);
+    assert.deepEqual(eveningChecklist.map(template => template.name), eveningNames);
+
     const scheduleConnection = await db.getConnection();
     try {
+        // A partially generated shift must still follow the template order.
+        await scheduleConnection.execute(
+            `INSERT INTO shift_tasks (name, template_id, shift_date, shift_name, origin_shift_date, origin_shift_name)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [eveningNames[1], eveningChecklist[1].id, evening.date, evening.name, evening.date, evening.name],
+        );
+        await generateTasksForShift(scheduleConnection, evening);
+        const eveningTasks: { name: string }[] =
+            await (await api(`/tasks?date=${evening.date}&shift=${evening.name}`, freshOfficer)).json();
+        assert.deepEqual(eveningTasks.map(task => task.name), eveningNames);
+
         for (const date of ["2032-02-27", "2032-02-27", "2032-02-28", "2032-02-29"]) {
             await generateTasksForShift(scheduleConnection, { date, name: "morning" });
         }

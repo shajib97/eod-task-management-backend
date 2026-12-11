@@ -19,7 +19,7 @@ export async function getTaskTemplates() {
          FROM task_templates
          ORDER BY
              FIELD(shift_name, 'morning', 'evening', 'night'),
-             CASE WHEN shift_name = 'morning' THEN id END,
+             CASE WHEN shift_name IN ('morning', 'evening') THEN id END,
              name,
              id`
     );
@@ -54,6 +54,7 @@ export async function generateTasksForShift(connection: PoolConnection, shift: S
                WHEN 'month-end' THEN ?
                WHEN 'holidays' THEN h.holiday_date IS NOT NULL
            END
+         ORDER BY t.id
          ON DUPLICATE KEY UPDATE id = shift_tasks.id`,
         [shift.date, shift.name, shift.date, shift.name, shift.date, shift.name, weekdayMask, isMonthEnd],
     );
