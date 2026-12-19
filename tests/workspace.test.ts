@@ -107,6 +107,28 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         return fetch(base + path, { headers, redirect: "manual", ...(body && { method: "POST", body: JSON.stringify(body) }) });
     }
 
+    assert.equal((await request("/health")).status, 200);
+    const unready = await request("/ready");
+    assert.equal(unready.status, 503);
+    assert.deepEqual(await unready.json(), { status: "not-ready" });
+    const unavailable = await request("/api/auth/sign-in/email", { body: { email: "officer@example.test", password: "fixture" } });
+    assert.equal(unavailable.status, 503);
+    const unavailableBody = await unavailable.json();
+    assert.equal(unavailableBody.code, "DATABASE_NOT_READY");
+    assert.ok(!JSON.stringify(unavailableBody).includes("acknowledged_at"));
+    assert.equal((await request("/api/workspace/tasks")).status, 503);
+    await setup.query(await readFile(new URL("../schema/013-handover-acknowledgment.sql", import.meta.url), "utf8"));
+    await setup.query(await readFile(new URL("../schema/014-timed-checklists.sql", import.meta.url), "utf8"));
+    const holidayMigration = await readFile(new URL("../schema/015-holiday-checklists.sql", import.meta.url), "utf8");
+    const [holidaySchema, holidaySeed] = holidayMigration.split("-- Seed holiday checklists");
+    assert.ok(holidaySeed);
+    await setup.query(holidaySchema);
+    // Allow the short failed-readiness cache to expire.
+    await delay(1_100);
+    const ready = await request("/ready");
+    assert.equal(ready.status, 200);
+    assert.deepEqual(await ready.json(), { status: "ready" });
+
     assert.equal((await request("/api/auth/ok", { proxy: false })).status, 403);
     const password = "initial-test-password";
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -749,7 +771,7 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         const forDate = async (date: string) => (await (await api(`/tasks?date=${date}&shift=morning`, freshOfficer)).json())
             .map((entry: { name: string }) => entry.name);
         assert.deepEqual(await forDate("2032-02-27"), [schedules[0].name, schedules[1].name, schedules[4].name]);
-        assert.deepEqual(await forDate("2032-02-28"), [schedules[0].name, schedules[2].name]);
+        assert.deepEqual(await forDate("2032-02-28"), [schedules[0].name, schedules[4].name]);
         assert.deepEqual(await forDate("2032-02-29"), [schedules[0].name, schedules[2].name, schedules[3].name]);
         const change = { id: String(dailyTemplate.id), scheduleMode: "weekdays", weekdaysMask: "2" };
         assert.equal((await api("/templates/schedule", freshOfficer, change)).status, 403);
@@ -949,5 +971,183 @@ test("invitation-only access, account throttling, workspace writes, report deliv
         assert.ok(await findTask(`/tasks?date=${repeatDate}&shift=${removalShift.name}`));
     } finally {
         removalConnection.release();
+    }
+
+    const monitoringName = "Quarter-hour monitoring fixture";
+    const deadlineName = "Night deadline fixture";
+    const lateDeadlineName = "Late deadline fixture";
+    assert.equal((await api("/templates", admin, { name: monitoringName, shift: "night", recurrenceMinutes: "15" })).status, 204);
+    assert.equal((await api("/templates", admin, { name: deadlineName, shift: "night", deadlineTime: "01:00" })).status, 204);
+    assert.equal((await api("/templates", admin, { name: lateDeadlineName, shift: "night", deadlineTime: "01:00" })).status, 204);
+    assert.equal((await api("/templates", admin, { name: "Invalid deadline fixture", shift: "morning", deadlineTime: "18:00" })).status, 400);
+    assert.equal((await api("/templates", admin, { name: "Invalid interval fixture", shift: "night", recurrenceMinutes: "1" })).status, 400);
+    const monitoringShift = { date: "2021-02-01", name: "night" } as const;
+    const monitoringQuery = `date=${monitoringShift.date}&shift=${monitoringShift.name}`;
+    const monitoringConnection = await db.getConnection();
+    try {
+        await generateTasksForShift(monitoringConnection, monitoringShift);
+        await generateTasksForShift(monitoringConnection, monitoringShift);
+        const generated = await (await api("/tasks?" + monitoringQuery, renewedCookie)).json();
+        const checks = generated.filter((entry: { name: string }) => entry.name === monitoringName);
+        assert.equal(checks.length, 40);
+        assert.equal(checks[0].scheduledAtDhaka, "2021-02-01T22:00");
+        assert.equal(checks[0].dueAtDhaka, "2021-02-01T22:15");
+        assert.equal(checks.at(-1).dueAtDhaka, "2021-02-02T08:00");
+        assert.equal(generated.find((entry: { name: string }) => entry.name === deadlineName).dueAtDhaka, "2021-02-02T01:00");
+        const beforeTransfer = await (await api("/reports?" + monitoringQuery, renewedCookie)).json();
+        assert.equal(beforeTransfer.filter((entry: { reportStatus: string }) => entry.reportStatus === "Missed").length, 40);
+        await setup.execute("UPDATE shift_tasks SET status = 'Completed', started_at = '2021-02-01 16:00:00', completed_at = '2021-02-01 16:20:00' WHERE id = ?", [checks[0].id]);
+        const lateDeadline = generated.find((entry: { name: string }) => entry.name === lateDeadlineName);
+        await setup.execute("UPDATE shift_tasks SET status = 'Completed', started_at = '2021-02-01 18:55:00', completed_at = '2021-02-01 19:05:00' WHERE id = ?", [lateDeadline.id]);
+        const lateSnapshot = await (await api("/reports/snapshot?" + monitoringQuery, renewedCookie)).json();
+        assert.ok(lateSnapshot.exceptions.some((entry: { id: number; reasons: string[] }) => entry.id === checks[0].id && entry.reasons.includes("Completed late")));
+        assert.ok(lateSnapshot.exceptions.some((entry: { id: number; reasons: string[] }) => entry.id === lateDeadline.id && entry.reasons.includes("Completed late")));
+        const followingShift = getNextShiftKey(monitoringShift);
+        await handOverUnfinishedTasks(monitoringConnection, monitoringShift, followingShift);
+        const afterTransfer = await (await api("/reports?" + monitoringQuery, renewedCookie)).json();
+        assert.equal(afterTransfer.filter((entry: { reportStatus: string }) => entry.reportStatus === "Missed").length, 39);
+        assert.equal(afterTransfer.find((entry: { name: string }) => entry.name === deadlineName).reportStatus, "Handed over");
+    } finally {
+        monitoringConnection.release();
+    }
+    const [futureResult] = await setup.execute<mysql.ResultSetHeader>(
+        "INSERT INTO shift_tasks (name, shift_date, shift_name, scheduled_at, due_at) VALUES (?, ?, ?, UTC_TIMESTAMP() + INTERVAL 1 MINUTE, UTC_TIMESTAMP() + INTERVAL 16 MINUTE)",
+        ["Upcoming check fixture", removalShift.date, removalShift.name],
+    );
+    const upcoming = (await (await api("/tasks?" + removalQuery, renewedCookie)).json())
+        .find((entry: { id: number }) => entry.id === futureResult.insertId);
+    assert.equal(upcoming.isUpcoming, 1);
+    const premature = await setStatus(renewedCookie, upcoming, "In progress");
+    assert.equal(premature.status, 409);
+    assert.equal((await premature.json()).code, "TASK_NOT_AVAILABLE");
+    assert.equal((await (await api("/tasks/follow-up", renewedCookie, {
+        id: String(upcoming.id), revision: String(upcoming.followUpRevision), ownerId: "", dueAtDhaka: "",
+        blocked: null, blockerReason: "", blockerTicket: "",
+    })).json()).success, false);
+
+    const { getPreviousShiftKey } = await import("../lib/current-shift");
+    const previousShift = getPreviousShiftKey(removalShift);
+    const receiptNames = ["Receipt only fixture", "Receipt ownership fixture", "Receipt race fixture"];
+    for (const name of receiptNames) {
+        await setup.execute(
+            "INSERT INTO shift_tasks (name, shift_date, shift_name, owner_user_id) VALUES (?, ?, ?, ?)",
+            [name, previousShift.date, previousShift.name, owner.id],
+        );
+    }
+    const receiptConnection = await db.getConnection();
+    try {
+        await handOverUnfinishedTasks(receiptConnection, previousShift, removalShift);
+    } finally {
+        receiptConnection.release();
+    }
+    const readReceipt = async (name: string) => (await (await api("/tasks?" + removalQuery, renewedCookie)).json())
+        .find((entry: { name: string }) => entry.name === name);
+    const receiptFields = (entry: { id: number; handoverId: number; followUpRevision: number }) => ({
+        id: String(entry.id), handoverId: String(entry.handoverId), revision: String(entry.followUpRevision),
+    });
+    const receipt = await readReceipt(receiptNames[0]);
+    assert.ok(receipt.handoverId);
+    assert.equal(receipt.acknowledgedAtDhaka, null);
+    assert.equal((await api("/handovers/acknowledge", "", receiptFields(receipt))).status, 401);
+    assert.equal((await (await api("/handovers/acknowledge", renewedCookie, {
+        ...receiptFields(receipt), handoverId: String(receipt.handoverId + 1),
+    })).json()).success, false);
+    const receiptResponse = await api("/handovers/acknowledge", renewedCookie, receiptFields(receipt));
+    assert.equal((await receiptResponse.json()).success, true);
+    const acknowledged = await readReceipt(receiptNames[0]);
+    assert.equal(acknowledged.acknowledgedByEmail, officerEmail);
+    assert.ok(acknowledged.acknowledgedAtDhaka);
+    assert.equal(acknowledged.ownerId, owner.id);
+    const history = await (await api("/handovers", renewedCookie)).json();
+    assert.equal(history.find((entry: { id: number }) => entry.id === receipt.handoverId).acknowledgedByEmail, officerEmail);
+    const { items: receiptEvents }: AuditPage = await (await api("/audit-events?requestId=" + receiptResponse.headers.get("x-request-id"), admin)).json();
+    assert.ok(receiptEvents.some(event => event.action === "tasks.handover_acknowledged" && event.actorEmail === officerEmail));
+    assert.equal((await (await api("/handovers/acknowledge", admin, {
+        ...receiptFields(acknowledged), takeOwnership: "on",
+    })).json()).success, false);
+    assert.equal((await readReceipt(receiptNames[0])).acknowledgedByEmail, officerEmail);
+
+    const ownershipReceipt = await readReceipt(receiptNames[1]);
+    assert.equal((await (await api("/handovers/acknowledge", renewedCookie, {
+        ...receiptFields(ownershipReceipt), revision: "0", takeOwnership: "on",
+    })).json()).success, false);
+    assert.equal((await (await api("/handovers/acknowledge", renewedCookie, {
+        ...receiptFields(ownershipReceipt), takeOwnership: "on",
+    })).json()).success, true);
+    assert.equal((await readReceipt(receiptNames[1])).ownerEmail, officerEmail);
+
+    const race = await readReceipt(receiptNames[2]);
+    const results = await Promise.all([admin, renewedCookie].map(async cookie =>
+        (await api("/handovers/acknowledge", cookie, receiptFields(race))).json()));
+    assert.equal(results.filter(result => result.success).length, 1);
+    const laterShift = getNextShiftKey(removalShift);
+    const nextConnection = await db.getConnection();
+    try {
+        await handOverUnfinishedTasks(nextConnection, removalShift, laterShift);
+    } finally {
+        nextConnection.release();
+    }
+    const laterReceipt = (await (await api(`/tasks?date=${laterShift.date}&shift=${laterShift.name}`, renewedCookie)).json())
+        .find((entry: { id: number }) => entry.id === receipt.id);
+    assert.notEqual(laterReceipt.handoverId, receipt.handoverId);
+    assert.equal(laterReceipt.acknowledgedAtDhaka, null);
+    assert.equal((await (await api("/handovers/acknowledge", renewedCookie, receiptFields(receipt))).json()).success, false);
+
+    // Seed the workbook lists after testing the general schedule APIs.
+    assert.equal((await api("/templates", admin, { name: "Check EOD Date carefully", shift: "morning" })).status, 204);
+    await setup.query(holidaySeed);
+    const [seeded] = await setup.execute<mysql.RowDataPacket[]>(
+        `SELECT name, shift_name FROM task_templates WHERE schedule_mode = 'holidays'
+         AND name <> 'Holiday-only checklist fixture' ORDER BY id`,
+    );
+    assert.equal(seeded.filter(entry => entry.shift_name === "morning").length, 19);
+    assert.equal(seeded.filter(entry => entry.shift_name === "evening").length, 11);
+    assert.equal(seeded.filter(entry => entry.shift_name === "night").length, 0);
+    const [matchingTemplates] = await setup.execute<mysql.RowDataPacket[]>(
+        "SELECT schedule_mode, skip_holidays FROM task_templates WHERE name = 'Check EOD Date carefully' AND shift_name = 'morning' ORDER BY holiday_only",
+    );
+    assert.equal(matchingTemplates.length, 2);
+    assert.equal(matchingTemplates[0].skip_holidays, 1);
+    assert.equal(matchingTemplates[1].schedule_mode, "holidays");
+    const holidayConnection = await db.getConnection();
+    try {
+        for (const date of ["2032-03-12", "2032-03-19", "2032-03-20", "2032-03-21"]) {
+            for (const name of ["morning", "evening"] as const) {
+                await generateTasksForShift(holidayConnection, { date, name });
+            }
+        }
+        const holidayTasks = async (date: string, name: string) => (await (await api(`/tasks?date=${date}&shift=${name}`, renewedCookie)).json());
+        const thirdFriday = await holidayTasks("2032-03-19", "morning");
+        const saturday = await holidayTasks("2032-03-20", "morning");
+        const sunday = await holidayTasks("2032-03-21", "morning");
+        const secondFriday = await holidayTasks("2032-03-12", "morning");
+        const namesOf = (tasks: { name: string }[]) => [...new Set(tasks.map(task => task.name))];
+        assert.ok(namesOf(thirdFriday).includes("Data Center water leakage check - every third Friday of the month"));
+        assert.ok(!namesOf(secondFriday).includes("Data Center water leakage check - every third Friday of the month"));
+        assert.ok(!namesOf(saturday).includes("Data Center water leakage check - every third Friday of the month"));
+        assert.ok(namesOf(saturday).some(name => name.startsWith("Generate Auto BO")));
+        assert.ok(!namesOf(thirdFriday).some(name => name.startsWith("Generate Auto BO")));
+        assert.ok(namesOf(thirdFriday).some(name => name.startsWith("Download daily all BO")));
+        assert.ok(!namesOf(saturday).some(name => name.startsWith("Download daily all BO")));
+        assert.ok(!namesOf(thirdFriday).includes(schedules[0].name));
+        assert.equal(sunday.filter((entry: { name: string }) => entry.name === "Check EOD Date carefully").length, 1);
+        assert.equal(thirdFriday.filter((entry: { name: string }) => entry.name === "Check EOD Date carefully").length, 1);
+        assert.ok(!namesOf(sunday).includes("Data Center water leakage check - every third Friday of the month"));
+        const network = thirdFriday.filter((entry: { name: string }) => entry.name === "Check network monitoring (Whatsup Gold) and DR cam Recording");
+        assert.deepEqual(network.map((entry: { dueAtDhaka: string }) => entry.dueAtDhaka),
+            ["2032-03-19T09:00", "2032-03-19T11:00", "2032-03-19T13:00", "2032-03-19T15:00"]);
+        const eveningFriday = await holidayTasks("2032-03-19", "evening");
+        const eveningSaturday = await holidayTasks("2032-03-20", "evening");
+        assert.ok(namesOf(eveningFriday).includes("Refresh Weekly BO reports for Dealing Room on Friday"));
+        assert.ok(!namesOf(eveningSaturday).includes("Refresh Weekly BO reports for Dealing Room on Friday"));
+        assert.equal(eveningSaturday.filter((entry: { name: string }) => entry.name === "SMS Monitoring").length, 28);
+        assert.ok(!namesOf(eveningSaturday).includes(eveningNames[0]));
+        assert.equal((await api("/templates/holidays", admin, { date: "2032-03-22", name: "Special holiday fixture" })).status, 204);
+        await generateTasksForShift(holidayConnection, { date: "2032-03-22", name: "morning" });
+        const extraHoliday = await holidayTasks("2032-03-22", "morning");
+        assert.ok(namesOf(extraHoliday).includes("Check EOD Date carefully"));
+        assert.ok(!namesOf(extraHoliday).some(name => name.startsWith("Generate Auto BO")));
+    } finally {
+        holidayConnection.release();
     }
 });

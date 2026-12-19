@@ -9,6 +9,9 @@ interface ShiftTask extends RowDataPacket {
     notes: string | null;
     status: TaskStatus;
     carriedOver: number;
+    handoverId: number | null;
+    acknowledgedAtDhaka: string | null;
+    acknowledgedByEmail: string | null;
     startedAtDhaka: string | null;
     completedAtDhaka: string | null;
     ownerId: string | null;
@@ -18,6 +21,8 @@ interface ShiftTask extends RowDataPacket {
     blockerReason: string | null;
     blockerTicket: string | null;
     followUpRevision: number;
+    scheduledAtDhaka: string | null;
+    isUpcoming: number;
 }
 
 export async function getShiftTasks(date: string, shiftName: string) {
@@ -31,7 +36,9 @@ export async function getShiftTasks(date: string, shiftName: string) {
             t.owner_user_id AS ownerId,
             owner.email AS ownerEmail,
             DATE_FORMAT(DATE_ADD(t.due_at, INTERVAL 6 HOUR), '%Y-%m-%dT%H:%i') AS dueAtDhaka,
-            (t.status <> 'Completed' AND t.due_at IS NOT NULL AND t.due_at < UTC_TIMESTAMP()) AS isOverdue,
+            DATE_FORMAT(DATE_ADD(t.scheduled_at, INTERVAL 6 HOUR), '%Y-%m-%dT%H:%i') AS scheduledAtDhaka,
+            (t.scheduled_at IS NOT NULL AND t.scheduled_at > UTC_TIMESTAMP()) AS isUpcoming,
+            (t.status <> 'Completed' AND t.due_at IS NOT NULL AND t.due_at <= UTC_TIMESTAMP()) AS isOverdue,
             t.blocker_reason AS blockerReason,
             t.blocker_ticket AS blockerTicket,
             t.follow_up_revision AS followUpRevision,
@@ -40,21 +47,26 @@ export async function getShiftTasks(date: string, shiftName: string) {
                 DATE_ADD(t.completed_at, INTERVAL 6 HOUR),
                 '%d-%m-%Y %h:%i:%s %p'
             ) AS completedAtDhaka,
-            EXISTS (
-                SELECT 1
-                FROM task_handovers AS h
-                WHERE h.task_id = t.id
-                  AND h.to_shift_date = t.shift_date
-                  AND h.to_shift_name = t.shift_name
-            ) AS carriedOver
+            (h.id IS NOT NULL) AS carriedOver,
+            h.id AS handoverId,
+            h.acknowledged_by_email AS acknowledgedByEmail,
+            DATE_FORMAT(DATE_ADD(h.acknowledged_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS acknowledgedAtDhaka
          FROM shift_tasks AS t
          LEFT JOIN \`user\` AS owner ON owner.id = t.owner_user_id
+         LEFT JOIN task_handovers AS h ON h.id = (
+             SELECT incoming.id FROM task_handovers AS incoming
+             WHERE incoming.task_id = t.id
+               AND incoming.to_shift_date = t.shift_date
+               AND incoming.to_shift_name = t.shift_name
+             ORDER BY incoming.id DESC LIMIT 1
+         )
          WHERE t.shift_date = ?
            AND t.shift_name = ?
            AND t.removed_at IS NULL
          ORDER BY
              CASE WHEN t.shift_name IN ('morning', 'evening') AND t.origin_shift_name = t.shift_name
                        AND t.origin_shift_date = t.shift_date THEN t.template_id END,
+             t.occurrence_no,
              t.id`,
         [date, shiftName]
     );

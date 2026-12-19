@@ -9,6 +9,7 @@ Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out 
 | Functionality | Routes | Required access |
 | --- | --- | --- |
 | Health check | `GET /health` | No session. Checks that Express responds. |
+| Readiness check | `GET /ready` | No session. Returns 200 when MySQL and the required schema are available, otherwise 503. |
 | Authentication | `/api/auth/*` | Better Auth applies its own session and registration rules. |
 | Current shift and sync | `GET /api/workspace/shifts/current`, `POST /api/workspace/shifts/sync` | Operator or admin |
 | Tasks, checklists, statuses, notes, follow-up, and removal | `GET /api/workspace/tasks`, `GET /api/workspace/tasks/assignees`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes,follow-up,remove}` | Operator or admin |
@@ -42,6 +43,10 @@ npm run dev
 
 Use `npm start` to run the service without watch mode and `npm run typecheck` to check its TypeScript.
 
+Run `npm run verify:readiness` before deployment to verify connectivity, the schema required by all current migrations, and table read access using the runtime account. The check reads metadata and zero application rows. It reports missing columns or enum values in the terminal. Keep the required schema contract in `lib/database-readiness.ts` updated when adding migrations.
+
+Use `/health` for process liveness and `/ready` for traffic readiness. The service checks readiness at startup and before API requests. Failed checks return a generic HTTP 503 with a short retry interval; details are recorded in backend logs. Checks share one in-flight probe and cache success for 10 seconds and failure for one second. The handover and report jobs verify readiness before processing.
+
 
 ## MySQL setup and upgrade
 
@@ -70,6 +75,12 @@ Migration [`010-shift-task-removal.sql`](schema/010-shift-task-removal.sql) adds
 Migration [`011-report-recovery.sql`](schema/011-report-recovery.sql) stores the next report shift and manual delivery verification time. Apply it before restarting the backend or report worker.
 
 Migration [`012-handover-report-progress.sql`](schema/012-handover-report-progress.sql) adds notes and start time to the handover snapshot. Apply it before restarting the backend and the report and handover workers.
+
+Migration [`013-handover-acknowledgment.sql`](schema/013-handover-acknowledgment.sql) adds the acknowledgment timestamp and officer identity to each transfer. Apply it before restarting the backend. The authorized `POST /api/workspace/handovers/acknowledge` request records receipt once per transfer, optionally assigns the task to the signed-in officer, and writes an audit event in the same transaction.
+
+Migration [`014-timed-checklists.sql`](schema/014-timed-checklists.sql) adds per-template deadlines and recurring intervals, plus a unique check occurrence within each origin shift. It presets the matching XMM, SWIFT HK LASER, data center, SMS, and branch reminder templates. Configure timing in Task Templates. Recurring checks open at the start of each 15, 30, 60, or 120-minute interval and are due at its end (or shift end). Future checks cannot be started prematurely. Unfinished recurring checks appear as missed in ended-shift reports, and late completions appear in report exceptions. Regular tasks continue to hand over. Schedule changes take effect when a checklist is next generated for a new shift. Keep the handover job scheduled to generate each current shift, including shifts when nobody signs in.
+
+Migration [`015-holiday-checklists.sql`](schema/015-holiday-checklists.sql) seeds the dedicated morning and evening holiday lists from the supplied workbook. Fridays and Saturdays are automatic holidays based on the Dhaka shift start date, and other holidays can be added through Task Templates. Existing regular morning and evening templates skip holidays. Holiday-only templates can use weekday and week-of-month restrictions and can have a shorter first recurring window. The separate template uniqueness constraint allows matching task names in both the regular and holiday lists. Existing night templates and previously generated tasks are preserved.
 
 ## Task ownership and blockers
 

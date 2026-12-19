@@ -54,7 +54,7 @@ async function renderPdf(report: ReportSnapshot) {
         pdf.fillColor("#172033").fontSize(15).text("Full task list");
         const totals = reportSummary(report.tasks);
         pdf.fontSize(10).text(
-            `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`,
+            `Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}    Missed: ${totals.missed}`,
         );
         pdf.moveDown();
         if (!report.tasks.length) pdf.text("No tasks recorded for this shift.");
@@ -127,7 +127,7 @@ function renderWorkbook(report: ReportSnapshot) {
         rows.push([textCell("Full task list", { columnSpan: columns.length, fontWeight: "bold", height: 22, backgroundColor: "#f4d57e" })]);
         const totals = reportSummary(report.tasks);
         rows.push(
-            [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}`, { columnSpan: columns.length })],
+            [textCell(`Total: ${totals.total}    Completed: ${totals.completed}    Pending: ${totals.pending}    In progress: ${totals.inProgress}    Blocked: ${totals.blocked}    Handed over: ${totals.handedOver}    Missed: ${totals.missed}`, { columnSpan: columns.length })],
             columns.map(({ label }) => textCell(label, { fontWeight: "bold", backgroundColor: "#e8eef5", height: 20 })),
         );
         if (!report.tasks.length) rows.push([textCell("No tasks recorded for this shift.", { columnSpan: columns.length })]);

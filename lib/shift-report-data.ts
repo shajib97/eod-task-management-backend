@@ -8,7 +8,7 @@ export interface ShiftReportTask extends RowDataPacket {
     id: number;
     name: string;
     notes: string | null;
-    reportStatus: TaskStatus | "Handed over";
+    reportStatus: TaskStatus | "Handed over" | "Missed";
     carriedIn: number;
     startedAtDhaka: string | null;
     completedAtDhaka: string | null;
@@ -28,10 +28,13 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
         `
         WITH requested AS (
             SELECT CAST(? AS DATE) AS shift_date, ? AS shift_name,
-                   LEAST(UTC_TIMESTAMP(), CAST(? AS DATETIME)) AS cutoff
+                   LEAST(UTC_TIMESTAMP(), CAST(? AS DATETIME)) AS cutoff,
+                   CAST(? AS DATETIME) AS shift_end
         ),
         report_rows AS (
-            SELECT t.id, t.name, t.notes, t.status AS reportStatus,
+            SELECT t.id, t.name, t.notes,
+                   CASE WHEN t.scheduled_at IS NOT NULL AND t.status <> 'Completed' AND s.cutoff >= s.shift_end
+                        THEN 'Missed' ELSE t.status END AS reportStatus,
                    EXISTS (
                        SELECT 1 FROM task_handovers incoming
                        WHERE incoming.task_id = t.id AND incoming.to_shift_date = s.shift_date
@@ -43,7 +46,8 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
                    owner.email AS ownerEmail,
                    DATE_FORMAT(DATE_ADD(t.due_at, INTERVAL 6 HOUR), '%Y-%m-%dT%H:%i') AS dueAtDhaka,
                    t.blocker_reason AS blockerReason, t.blocker_ticket AS blockerTicket,
-                   (t.status <> 'Completed' AND COALESCE(t.due_at < s.cutoff, FALSE)) AS overdue,
+                   ((t.status <> 'Completed' AND COALESCE(t.due_at <= s.cutoff, FALSE))
+                    OR (t.status = 'Completed' AND COALESCE(t.completed_at > t.due_at, FALSE))) AS overdue,
                    (t.status = 'Blocked') AS blocked
             FROM requested s
             JOIN shift_tasks t ON t.shift_date = s.shift_date AND t.shift_name = s.shift_name
@@ -95,7 +99,7 @@ export async function getShiftReportData(shift: ShiftKey, connection: Pick<PoolC
         FROM report_rows r CROSS JOIN requested s
         ORDER BY r.id LIMIT ?
         `,
-        [shift.date, shift.name, getShiftEndUtc(shift), maxReportTasks + 1],
+        [shift.date, shift.name, getShiftEndUtc(shift), getShiftEndUtc(shift), maxReportTasks + 1],
     );
 
     requireReportInputWithinBudget(tasks);

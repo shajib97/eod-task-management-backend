@@ -40,6 +40,8 @@ interface LockedTask extends RowDataPacket {
     blockerReason: string | null;
     blockerTicket: string | null;
     revision: number;
+    isUpcoming: number;
+    isRecurring: number;
 }
 
 async function lockCurrentTask(connection: PoolConnection, id: number, shift: ShiftKey) {
@@ -47,7 +49,9 @@ async function lockCurrentTask(connection: PoolConnection, id: number, shift: Sh
         `SELECT status, (started_at IS NOT NULL) AS hasStarted, owner_user_id AS ownerId,
                 DATE_FORMAT(DATE_ADD(due_at, INTERVAL 6 HOUR), '%Y-%m-%dT%H:%i') AS dueAtDhaka,
                 blocker_reason AS blockerReason, blocker_ticket AS blockerTicket,
-                follow_up_revision AS revision
+                follow_up_revision AS revision,
+                (scheduled_at IS NOT NULL AND scheduled_at > UTC_TIMESTAMP()) AS isUpcoming,
+                (scheduled_at IS NOT NULL) AS isRecurring
          FROM shift_tasks
          WHERE id = ? AND shift_date = ? AND shift_name = ? AND removed_at IS NULL
          FOR UPDATE`,
@@ -66,6 +70,62 @@ function taskRevision(value: unknown) {
     if (typeof value !== "string" || !/^(0|[1-9]\d{0,9})$/.test(value)) return null;
     const revision = Number(value);
     return revision <= 0xffff_ffff ? revision : null;
+}
+
+export async function acknowledgeHandover(formData: Fields, access: OperatorAccess) {
+    const id = taskId(formData.get("id"));
+    const handoverId = taskId(formData.get("handoverId"));
+    const revision = taskRevision(formData.get("revision"));
+    const takeOwnership = formData.get("takeOwnership");
+    if (!id || !handoverId || revision === null || (takeOwnership !== null && takeOwnership !== "on")) {
+        throw new RequestError(400, "Invalid handover details.");
+    }
+
+    return inTransaction(async connection => {
+        const shift = getCurrentShiftKey();
+        const task = await lockCurrentTask(connection, id, shift);
+        if (!task) return { success: false, message: "This task has moved or is no longer available." };
+
+        const [[handover]] = await connection.execute<(RowDataPacket & { id: number; acknowledged: number })[]>(
+            `SELECT id, (acknowledged_at IS NOT NULL) AS acknowledged
+             FROM task_handovers
+             WHERE task_id = ? AND to_shift_date = ? AND to_shift_name = ?
+             ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+            [id, shift.date, shift.name],
+        );
+        if (!handover || handover.id !== handoverId) {
+            return { success: false, message: "This handover changed. Review the latest task details." };
+        }
+        if (handover.acknowledged) {
+            return { success: false, message: "This handover has already been acknowledged." };
+        }
+        if (task.revision !== revision) {
+            return { success: false, message: "This task changed. Review the latest details before acknowledging." };
+        }
+        if (takeOwnership && task.status === "Completed") {
+            return { success: false, message: "A completed task can be acknowledged without changing its owner." };
+        }
+
+        const ownerId = takeOwnership ? access.user.id : task.ownerId;
+        await connection.execute(
+            `UPDATE task_handovers
+             SET acknowledged_at = UTC_TIMESTAMP(3), acknowledged_by_user_id = ?, acknowledged_by_email = ?
+             WHERE id = ?`,
+            [access.user.id, access.user.email, handoverId],
+        );
+        await connection.execute(
+            "UPDATE shift_tasks SET owner_user_id = ?, follow_up_revision = follow_up_revision + 1 WHERE id = ?",
+            [ownerId, id],
+        );
+        await appendAuditEvent(connection, {
+            action: "tasks.handover_acknowledged", actor: auditUser(access), target: { type: "task", id },
+            details: {
+                handoverId, shiftDate: shift.date, shift: shift.name,
+                ownerChanged: ownerId !== task.ownerId, previousOwnerId: task.ownerId, ownerId,
+            },
+        });
+        return { success: true, message: takeOwnership ? "Handover acknowledged and task assigned to you." : "Handover acknowledged." };
+    });
 }
 
 export async function removeShiftTask(formData: Fields, access: OperatorAccess) {
@@ -121,6 +181,7 @@ export async function updateTaskStatus(formData: Fields, access: OperatorAccess)
         if (!task || task.revision !== revision) {
             throw new RequestError(409, "This task changed or moved. Review the latest details before trying again.", "TASK_CHANGED");
         }
+        if (task.isUpcoming) throw new RequestError(409, "This check is not available yet. Wait until its scheduled window.", "TASK_NOT_AVAILABLE");
         if (task.status === status) return;
         if (status === "Completed" && !task.hasStarted) {
             throw new RequestError(409, "Start this task before marking it complete.");
@@ -204,6 +265,9 @@ export async function updateTaskFollowUp(formData: Fields, access: OperatorAcces
         const statusBeforeBlock = task.hasStarted ? "In progress" : "Pending";
         const status = blocked ? "Blocked" : task.status === "Blocked" ? statusBeforeBlock : task.status;
         const dueChanged = (dueAtDhaka || null) !== task.dueAtDhaka;
+        if (task.isRecurring && dueChanged) {
+            return { success: false, message: "Recurring checks keep their scheduled deadline." };
+        }
         const blockerChanged = reason !== task.blockerReason || ticket !== task.blockerTicket;
         if (!ownerChanged && !dueChanged && !blockerChanged && status === task.status) {
             return { success: true, message: "Task details saved." };

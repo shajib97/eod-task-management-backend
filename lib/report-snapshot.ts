@@ -64,6 +64,7 @@ export function reportSummary(tasks: ReportTask[]) {
         inProgress: tasks.filter(task => task.reportStatus === "In progress").length,
         blocked: tasks.filter(task => task.reportStatus === "Blocked").length,
         handedOver: tasks.filter(task => task.reportStatus === "Handed over").length,
+        missed: tasks.filter(task => task.reportStatus === "Missed").length,
     };
 }
 
@@ -74,7 +75,8 @@ export function reportDestination(task: ReportTask) {
 function reportExceptions(tasks: ReportTask[]) {
     return tasks.flatMap(task => {
         const reasons: string[] = [];
-        if (task.overdue) reasons.push("Overdue");
+        if (task.reportStatus === "Missed") reasons.push("Missed check");
+        else if (task.overdue) reasons.push(task.reportStatus === "Completed" ? "Completed late" : "Overdue");
         if (task.blocked || task.reportStatus === "Blocked") reasons.push("Blocked");
         if ((task.handoverCount ?? 0) >= 2) reasons.push(`Carried over ${task.handoverCount} times`);
         if (reasons.length === 0) return [];
@@ -149,6 +151,7 @@ export function reportText(shift: ShiftKey, tasks: ReportTask[], submittedBy?: s
         `In progress: ${summary.inProgress}`,
         `Blocked: ${summary.blocked}`,
         `Handed over: ${summary.handedOver}`,
+        `Missed checks: ${summary.missed}`,
     ];
     if (!tasks.length) lines.push("", "No tasks recorded for this shift.");
     for (const task of tasks) {

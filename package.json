@@ -15,7 +15,8 @@
     "test:email": "node --env-file-if-exists=.env.local scripts/test-email.mjs",
     "test": "tsx --test tests/*.test.ts",
     "invite:user": "tsx --env-file-if-exists=.env.local scripts/invite-user.ts",
-    "verify:db-security": "tsx --env-file-if-exists=.env.local scripts/verify-db-security.ts"
+    "verify:db-security": "tsx --env-file-if-exists=.env.local scripts/verify-db-security.ts",
+    "verify:readiness": "tsx --env-file-if-exists=.env.local scripts/verify-readiness.ts"
   },
   "dependencies": {
     "better-auth": "1.7.23",

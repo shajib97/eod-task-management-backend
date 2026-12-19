@@ -68,3 +68,10 @@ export function getShiftEndUtc(shift: ShiftKey) {
     end.setUTCHours({ morning: 9, evening: 16, night: 26 }[shift.name]);
     return end;
 }
+
+export const shiftStartMinutes = { morning: 8 * 60, evening: 15 * 60, night: 22 * 60 };
+export const shiftDurationMinutes = { morning: 7 * 60, evening: 7 * 60, night: 10 * 60 };
+
+export function getShiftStartUtc(shift: ShiftKey) {
+    return new Date(getShiftEndUtc(shift).getTime() - shiftDurationMinutes[shift.name] * 60_000);
+}

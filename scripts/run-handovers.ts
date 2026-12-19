@@ -5,7 +5,9 @@ import {
     type ShiftKey,
 } from "../lib/current-shift";
 import { db } from "../lib/db";
+import { getDatabaseReadiness } from "../lib/database-readiness";
 import { handOverUnfinishedTasks } from "../lib/task-handovers";
+import { generateTasksForShift } from "../lib/task-templates";
 
 interface SourceShift extends RowDataPacket {
     date: string;
@@ -17,6 +19,7 @@ interface LockResult extends RowDataPacket {
 }
 
 async function runHandovers() {
+    if (!(await getDatabaseReadiness()).ready) throw new Error("Database is not ready.");
     const lockConnection = await db.getConnection();
 
     try {
@@ -39,7 +42,7 @@ async function runHandovers() {
            DATE_FORMAT(shift_date, '%Y-%m-%d') AS date,
            shift_name AS name
          FROM shift_tasks
-         WHERE status <> 'Completed' AND removed_at IS NULL
+         WHERE status <> 'Completed' AND removed_at IS NULL AND scheduled_at IS NULL
            AND (
              shift_date < ?
              OR (
@@ -71,6 +74,7 @@ async function runHandovers() {
             );
         }
 
+        await generateTasksForShift(lockConnection, current);
         console.log(`Finished. Total task transfers: ${totalMoved}`);
     } finally {
         try {

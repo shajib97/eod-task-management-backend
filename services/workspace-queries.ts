@@ -26,6 +26,8 @@ interface Handover extends RowDataPacket {
     from_shift_name: string;
     to_date: string;
     to_shift_name: string;
+    acknowledgedAtDhaka: string | null;
+    acknowledgedByEmail: string | null;
 }
 
 export async function getHandovers() {
@@ -43,7 +45,9 @@ export async function getHandovers() {
                 h.to_shift_date,
                 '%Y-%m-%d'
             ) AS to_date,
-            h.to_shift_name
+            h.to_shift_name,
+            h.acknowledged_by_email AS acknowledgedByEmail,
+            DATE_FORMAT(DATE_ADD(h.acknowledged_at, INTERVAL 6 HOUR), '%d-%m-%Y %h:%i:%s %p') AS acknowledgedAtDhaka
          FROM task_handovers AS h
          JOIN shift_tasks AS t ON t.id = h.task_id
          ORDER BY h.id DESC
