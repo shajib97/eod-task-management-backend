@@ -15,7 +15,7 @@ import { recordSessionActivity } from "./services/session-activity";
 import { saveEmailReportSettings } from "./services/settings";
 import { acknowledgeHandover, addTask, generateShiftChecklist, removeShiftTask, updateTaskFollowUp, updateTaskNotes, updateTaskStatus } from "./services/shift-tasks";
 import {
-    addTaskTemplate, removeChecklistHoliday, renameTaskTemplate, saveChecklistHoliday, updateTemplateSchedule, updateTemplateStatus,
+    addTaskTemplate, importTaskTemplates, previewTemplateImport, reorderTaskTemplates, removeChecklistHoliday, renameTaskTemplate, saveChecklistHoliday, updateTemplateSchedule, updateTemplateStatus,
 } from "./services/task-templates";
 import { addApprovedUser, manageApprovedUser, resendInvitation } from "./services/users";
 import { getAuditEvents } from "./services/audit-events";
@@ -143,6 +143,9 @@ workspace.post("/users", write(addApprovedUser, requireAdmin));
 workspace.post("/users/access", write(manageApprovedUser, requireAdmin));
 workspace.post("/users/invite", write(resendInvitation, requireAdmin));
 workspace.post("/templates", write(addTaskTemplate, requireAdmin));
+workspace.post("/templates/import/preview", write(previewTemplateImport, requireAdmin));
+workspace.post("/templates/import", write(importTaskTemplates, requireAdmin));
+workspace.post("/templates/reorder", write(reorderTaskTemplates, requireAdmin));
 workspace.post("/templates/status", write(updateTemplateStatus, requireAdmin));
 workspace.post("/templates/name", write(renameTaskTemplate, requireAdmin));
 workspace.post("/templates/schedule", write(updateTemplateSchedule, requireAdmin));

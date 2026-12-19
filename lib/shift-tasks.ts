@@ -64,7 +64,9 @@ export async function getShiftTasks(date: string, shiftName: string) {
            AND t.shift_name = ?
            AND t.removed_at IS NULL
          ORDER BY
-             CASE WHEN t.shift_name IN ('morning', 'evening') AND t.origin_shift_name = t.shift_name
+             CASE WHEN t.origin_shift_name = t.shift_name AND t.origin_shift_date = t.shift_date
+                  THEN COALESCE(t.template_order, CASE WHEN t.shift_name IN ('morning', 'evening') THEN t.template_id END) END,
+             CASE WHEN t.template_order IS NOT NULL AND t.origin_shift_name = t.shift_name
                        AND t.origin_shift_date = t.shift_date THEN t.template_id END,
              t.occurrence_no,
              t.id`,

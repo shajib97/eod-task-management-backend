@@ -15,6 +15,7 @@ type AuditAction =
     | "tasks.handover_acknowledged"
     | "templates.created" | "templates.renamed" | "templates.status_changed" | "templates.schedule_changed"
     | "templates.holiday_saved" | "templates.holiday_removed"
+    | "templates.bulk_imported" | "templates.reordered"
     | "reports.queued" | "reports.delivery" | "reports.reviewed"
     | "settings.report_email_changed" | "audit.viewed";
 

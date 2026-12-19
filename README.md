@@ -1,142 +1,251 @@
-# EOD Task Management API
+# EOD Task Management — Backend API
 
-Standalone Express service for the EOD workspace. It owns Better Auth, MySQL queries and transactions, shift processing, report generation, and SMTP delivery.
+The Express backend provides the application logic, security boundary, database access, report generation, SMTP delivery, and scheduled processing for the [EOD Task Management frontend](https://github.com/shajib97/eod-task-management).
 
-## API and access
+## Technology and architecture
 
-Next.js reads and writes workspace data over HTTP. Browser sign-in and sign-out go through the frontend's same-origin auth proxy to Express. Scheduled jobs run directly in the backend project.
+| Layer | Technology |
+| --- | --- |
+| API | Node.js 22.9+, Express 5, TypeScript, tsx |
+| Authentication | Better Auth 1.7.23, email/password authentication and MySQL-backed sessions |
+| Database | MySQL 8+, mysql2 connection pool, parameterized SQL |
+| Reports | PDFKit, write-excel-file |
+| Email | Nodemailer over Gmail SMTP with required TLS |
+| Frontend | Next.js 16, React 19, Tailwind CSS |
 
-| Functionality | Routes | Required access |
+```text
+Browser (Next.js frontend)
+             |
+             | Session cookie and authorized JSON requests
+             v
+Express API ---> Better Auth / workspace authorization
+             |
+             +---> MySQL (sessions, workspaces, templates, task history, audit)
+             |
+             +---> Report generation ---> SMTP
+             |
+             +---> Scheduled handover and report workers
+```
+
+The browser uses the Next.js same-origin authentication proxy. Next.js Server Components and Server Actions call the workspace API. Express derives authorization and actor identity from the verified session, owns all database and email connections, and returns the data required for each authorized workflow.
+
+## Functionality
+
+### Authentication and access
+
+- Admins approve work email addresses and invite users to set a password through a one-time emailed link. Password setup establishes mailbox ownership. Public sign-up and verification-email routes are disabled.
+- Both operators and admins can manage current shift tasks, handovers, task history, report previews and manual report delivery. User approvals, email configuration, task templates, holiday management, bulk import, reordering, audit reads, and uncertain delivery review require admin access.
+- Sessions expire after 15 minutes of inactivity. The authenticated session activity endpoint records recent interaction across browser tabs. Background sync validates the session without renewing its idle deadline.
+- Approval changes revoke previous sessions and outstanding password links. Successful password resets revoke earlier sessions and remaining password reset links.
+
+### Shifts and checklist generation
+
+The backend uses Asia/Dhaka time for shift boundaries and the shift start date as the shift key.
+
+| Shift key | Name | Time in Dhaka |
 | --- | --- | --- |
-| Health check | `GET /health` | No session. Checks that Express responds. |
-| Readiness check | `GET /ready` | No session. Returns 200 when MySQL and the required schema are available, otherwise 503. |
-| Authentication | `/api/auth/*` | Better Auth applies its own session and registration rules. |
-| Current shift and sync | `GET /api/workspace/shifts/current`, `POST /api/workspace/shifts/sync` | Operator or admin |
-| Tasks, checklists, statuses, notes, follow-up, and removal | `GET /api/workspace/tasks`, `GET /api/workspace/tasks/assignees`, `POST /api/workspace/tasks`, `POST /api/workspace/tasks/{checklist,status,notes,follow-up,remove}` | Operator or admin |
-| History, activity, and handovers | `GET /api/workspace/{task-history,recent-activity,handovers}` | Operator or admin |
-| Shift reports and delivery | `GET /api/workspace/reports`, `GET /api/workspace/reports/{delivery,snapshot,file}`, `POST /api/workspace/reports/send` | Operator or admin |
-| Review uncertain report deliveries | `POST /api/workspace/reports/review` | Admin |
-| Approved users | `GET` and `POST /api/workspace/users`, `POST /api/workspace/users/{access,invite}` | Admin |
-| Task templates and holiday calendar | `GET` and `POST /api/workspace/templates`, `POST /api/workspace/templates/{status,name,schedule}`, `GET` and `POST /api/workspace/templates/holidays`, `POST /api/workspace/templates/holidays/remove` | Admin |
-| Report recipients | `GET` and `POST /api/workspace/settings/email` | Admin |
-| Audit Log | `GET /api/workspace/audit-events` | Admin |
+| `morning` | A | 08:00–15:00 |
+| `evening` | B | 15:00–22:00 |
+| `night` | C | 22:00–08:00 next day |
 
-Braces list alternative path segments. The workspace routes are registered in [workspace.ts](workspace.ts).
+- Templates can be daily, selected weekdays, month-end, or holiday-only. They can include specific Dhaka deadlines and recurring intervals of 15, 30, 60, or 120 minutes.
+- Fridays and Saturdays automatically qualify as holidays. The admin-maintained holiday calendar provides additional dates. Existing regular morning and evening templates skip holidays, and the seeded holiday lists contain 19 and 11 templates respectively. Holiday templates support weekday and week-of-month restrictions. Night templates retain their own schedule configuration.
+- A recurring template creates separate occurrences, each with its own availability time, deadline, status, and timing information. A shorter first interval is supported for specified holiday checkpoints. Future occurrences cannot be started before their scheduled window. Recurring deadlines are fixed when the task is generated.
+- Bulk import accepts up to 200 nonblank task names, each up to 120 characters. The preview checks duplicate and existing names using MySQL's name collation. The import rechecks under a lock and inserts new entries in the submitted order.
+- Reordering is scoped to a shift and its regular or holiday checklist. The backend checks the original sequence, validates the permutation, and stores the order transactionally. Task generation copies display positions onto new task records. Existing task sequences and names are retained through template changes.
+- The unique template occurrence constraint protects against duplicate checklist generation. Existing instances, including removed tasks, retain their identity when generation is retried.
 
-## Security and data handling
+### Task status, handover and history
 
-- [Permissions](lib/permissions.ts) resolve the Better Auth session from the cookie with the session cookie cache disabled. They require a verified email and check the active approval record in MySQL on every workspace request. Mutations that record an operator use the identity from that session.
-- Express requires JSON for workspace writes and limits parsed JSON bodies to 64 KB. Routes and services validate values such as shift dates, statuses, task IDs, and note lengths. Queries use bound parameters for user-supplied values.
-- Transactions and row locks protect task status and history updates, concurrent note edits, and approval changes. Handover and report processing use database locks. Recorded report delivery state helps prevent duplicate sends.
-- Sessions expire after 15 minutes without workspace interaction. The protected activity endpoint extends an active session, and background shift polling only validates it. Existing sessions older than the idle limit may need a fresh sign-in.
-- Workspace responses use `Cache-Control: no-store`. Unexpected failures are logged on the backend and return a generic error. API responses intentionally include authorized workspace data, such as task notes and report snapshots, so review response fields when adding endpoints.
-- Keep database and SMTP credentials and `BETTER_AUTH_SECRET` in the Express environment. Give the Next.js service network access to Express and keep Express on a private interface where possible. Use HTTPS for the browser-facing frontend in production.
+- Tasks support Pending, In progress, Blocked, and Completed. Start records the first start time. Completion requires starting the task first and records the end time. Reopening clears the active completion timestamp while preserving the status history and first start timestamp.
+- Operators can assign a verified user with active workspace access, edit progress notes, set a due time, and record blocker reasons or incident references. Blocked tasks can be unblocked to the previous work state.
+- Status and follow-up changes validate the task revision under a transaction lock. Note edits check the original note so concurrent edits can be detected. Stale status requests return HTTP 409.
+- Removing a task records a soft removal timestamp and appends an audit event. Removed tasks are excluded from current checklists, new reports, and future handovers. History and previously saved reports retain their evidence.
+- The handover job transfers unfinished ordinary tasks from ended shifts and captures notes, start timing, owner, due time, and blockers at transfer. An operator can acknowledge each incoming transfer once, with optional ownership assignment. The acknowledgment and audit event are committed together.
+- Unfinished recurring checks stay in their originating shift. Ended-shift reports show them as Missed. Completed tasks that exceed a due time appear as late in report exceptions.
 
-## Run
+### Reports and delivery
 
-Use Node.js 22.9 or newer. Copy `.env.example` to `.env.local` and configure it for the existing MySQL schema. Use the existing Better Auth secret and set `BETTER_AUTH_URL` to the public frontend origin. For a deployment, variables can be supplied directly in the process environment.
+- Operators can request a report for a specific date and shift, view exceptions, and preview/download actual PDF and Excel files. PDFs embed Noto Sans Bengali for Bangla and Latin text. [Font release](https://github.com/notofonts/bengali/releases/tag/NotoSansBengali-v3.011) · [Font license](assets/fonts/OFL-NotoSansBengali.txt)
+- Structured report data includes status and timing, ownership, deadline, blockers, notes, repeated handovers, missed checks, and late completions. Historical handed-over rows use stored transfer information, and saved report snapshots retain their original contents.
+- The file endpoint accepts `date`, `shift`, `format` (`pdf` or `xlsx`), and optional `view=inline`. The frontend includes the snapshot `revision` when opening the file and submitting a manual email so a changed draft can be reviewed.
+- A manual send attaches the selected format and records the authenticated operator. Automatic reports use PDF by default. Email can be sent after the shift has ended.
+- Queued and sent reports store the snapshot and original recipients. One shift has one delivery record with a per-shift lock. Interrupted or ambiguous SMTP attempts become uncertain and require administrative review before retrying. SMTP acceptance records the sending server's result; recipient inbox delivery can require separate verification.
+- The report worker catches up missed shifts in order. An administrator may record verified delivery or authorize a retry using the saved snapshot and recipients.
+- Each report supports up to 500 tasks and 512 KiB of input, with a 10 MiB attachment limit and at most two concurrent renders per backend process.
+
+## API reference
+
+All workspace routes use the prefix `/api/workspace`. Protected endpoints require the session cookie and active approval. Braces indicate alternative path segments.
+
+| Area | Method and path | Access |
+| --- | --- | --- |
+| Process and DB readiness | `GET /health`, `GET /ready` | Public health probes |
+| Authentication | `/api/auth/*` | Better Auth via trusted proxy |
+| Session | `GET /session`, `POST /session/activity` | Operator or admin |
+| Admin session | `GET /session/admin` | Admin |
+| Shift | `GET /shifts/current`, `POST /shifts/sync` | Operator or admin |
+| Checklist | `GET /tasks?date=&shift=`, `GET /tasks/assignees`, `POST /tasks`, `POST /tasks/checklist` | Operator or admin |
+| Task edits | `POST /tasks/{status,notes,follow-up,remove}` | Operator or admin |
+| Handovers and history | `GET /handovers`, `POST /handovers/acknowledge`, `GET /task-history`, `GET /recent-activity` | Operator or admin |
+| Report data and files | `GET /reports`, `GET /reports/{delivery,previous-delivery,snapshot,file}` | Operator or admin |
+| Manual report send | `POST /reports/send` | Operator or admin |
+| Uncertain delivery review | `POST /reports/review` | Admin |
+| Approved users | `GET /users`, `POST /users`, `POST /users/{access,invite}` | Admin |
+| Templates | `GET /templates`, `POST /templates`, `POST /templates/{status,name,schedule}` | Admin |
+| Bulk import and order | `POST /templates/import/preview`, `POST /templates/import`, `POST /templates/reorder` | Admin |
+| Additional holiday dates | `GET /templates/holidays`, `POST /templates/holidays`, `POST /templates/holidays/remove` | Admin |
+| Report email settings | `GET /settings/email`, `POST /settings/email` | Admin |
+| Audit events | `GET /audit-events` | Admin |
+
+The exact contracts and access wrappers are defined in [workspace.ts](workspace.ts), [server.ts](server.ts), and the service modules. Workspace mutations use JSON bodies and share request ID and error handling.
+
+## Security and auditability
+
+- [Permissions](lib/permissions.ts) verifies session cookies against MySQL with the cookie cache disabled. A request also requires verified email, active approval, and a valid role. Session cutoffs reject credentials created before the latest revocation.
+- Identity and audit attribution come from the authenticated backend session. Auth and workspace APIs validate request fields and return controlled errors. Express limits workspace JSON bodies to 64 KB. Queries bind user-supplied values.
+- Database transactions and row locks protect task state, ownership, notes, handovers, audit writes, template order, and report state. Named locks coordinate bulk template imports, reorder operations, scheduled handovers, and report delivery.
+- API responses use `Cache-Control: no-store`. Unexpected errors are logged on the backend and return a generic response. MySQL and SMTP credentials and the authentication secret stay in the backend environment.
+- Sign-in requests have per-IP rate limiting and up to 10 attempts per approved email and trusted source IP per 15 minutes. Shared quota storage uses `auth_rate_limit`.
+- Public recovery and admin invitations use separate rate limits, each with one send per approved address per 15 minutes and 100 sends globally per 24-hour window. Public recovery sends email in the background. Reset links expire in one hour, invitation links in 24 hours. Passwords require 12–128 characters.
+- Audit records contain a UTC timestamp, category, actor, action, target, outcome, and request ID. Coverage includes sign-ins, session and password events, access approvals/revocation, task changes, acknowledgments, handovers, template changes, bulk imports, reordering, report delivery, settings changes, and audit reads. Sign-in failures rejected before application hooks and silent session expiry are outside recorded coverage.
+- Workspace changes and their audit events share database transactions. Events from Better Auth hooks and completed invitation sends are recorded on a best-effort basis with errors logged. Audit details omit passwords, session tokens, raw task notes, email contents, and report recipient lists.
+- The admin audit endpoint returns up to 50 records per page, accepts `category`, `outcome`, `actor`, `requestId` and inclusive Dhaka dates `from` and `to`. Use its `nextBefore` value as `before` with identical filters to load additional records.
+- The runtime MySQL account should have table-scoped data privileges. Audit events are append-only through the application, and the runtime role grants only SELECT and INSERT on `audit_events`. A separate privileged account handles schema changes and authorized audit retention. Protect audit records and backups as personal and operational data.
+
+## Environment and local startup
+
+Prerequisites are Node.js 22.9 or newer and MySQL 8+. Configure `.env.local` from [`.env.example`](.env.example). Use the existing Better Auth secret and public frontend origin for upgraded installations.
+
+| Variable | Purpose |
+| --- | --- |
+| `HOST`, `PORT` | Express listener. Defaults to `127.0.0.1:4000`. |
+| `BETTER_AUTH_URL` | Browser-visible frontend origin, for example `http://localhost:3000` locally. |
+| `BETTER_AUTH_SECRET` | Private persistent authentication secret. |
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | MySQL connection and runtime account. Port defaults to 3306. |
+| `AUTH_PROXY_SECRET` | Server-only shared auth proxy secret for production. It must match the frontend value. |
+| `SMTP_USER`, `SMTP_PASSWORD` | Gmail SMTP credentials for invitations, recovery and reports. |
+| `REPORT_TEST_TO` | Destination for the explicit test-email command. |
+
+Generate a random secret when provisioning a new instance and keep the value in private deployment configuration.
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Generate separate values for authentication and trusted-proxy secrets. Preserve existing secret values during upgrades.
 
 ```powershell
 npm ci
+npm run verify:readiness
 npm run dev
 ```
 
-Use `npm start` to run the service without watch mode and `npm run typecheck` to check its TypeScript.
-
-Run `npm run verify:readiness` before deployment to verify connectivity, the schema required by all current migrations, and table read access using the runtime account. The check reads metadata and zero application rows. It reports missing columns or enum values in the terminal. Keep the required schema contract in `lib/database-readiness.ts` updated when adding migrations.
-
-Use `/health` for process liveness and `/ready` for traffic readiness. The service checks readiness at startup and before API requests. Failed checks return a generic HTTP 503 with a short retry interval; details are recorded in backend logs. Checks share one in-flight probe and cache success for 10 seconds and failure for one second. The handover and report jobs verify readiness before processing.
-
+Use `npm start` to launch the service without watch mode. Run the Next.js frontend in a separate terminal.
 
 ## MySQL setup and upgrade
 
-For a fresh MySQL 8+ database, apply [better-auth-schema.sql](better-auth-schema.sql) and the numbered migrations in [schema](schema) in order. Add the first approved administrator to `allowed_emails` using your database provisioning account. Send the first administrator a set-password link using the backend environment with SMTP configured.
+For a fresh database, create the configured schema with a MySQL administrator and apply [better-auth-schema.sql](better-auth-schema.sql) followed by all files in [schema/](schema/) in numeric order. For an existing database, apply only the pending migrations in order. Use a schema administrator or migration account for these scripts. Runtime services should use the separate application account.
+
+| Migration | Purpose |
+| --- | --- |
+| [001](schema/001-workspace.sql) | Workspace tables, templates, tasks, approvals, report settings, delivery, transfers and task history |
+| [002](schema/002-auth-rate-limit.sql) | Database-backed authentication and password-email rate limits |
+| [003](schema/003-audit-events.sql) | Audit event storage |
+| [004](schema/004-report-attachments.sql) | Structured report snapshots and attachment format |
+| [005](schema/005-task-follow-up.sql) | Ownership, due times, blockers and task revision |
+| [006](schema/006-task-timing.sql) | Task start time and In progress status |
+| [007](schema/007-checklist-schedules.sql) | Template schedules and additional holiday dates |
+| [008](schema/008-report-exceptions.sql) | Owner, due time and blocker snapshot at handover |
+| [009](schema/009-session-revocation.sql) | Session-revocation cutoff |
+| [010](schema/010-shift-task-removal.sql) | Soft removal of current tasks |
+| [011](schema/011-report-recovery.sql) | Durable report catch-up position and manual delivery verification |
+| [012](schema/012-handover-report-progress.sql) | Historical notes and start timing on transfer records |
+| [013](schema/013-handover-acknowledgment.sql) | Acknowledgment time and receiving officer identity |
+| [014](schema/014-timed-checklists.sql) | Fixed deadlines, recurring occurrences and selected operational timing presets |
+| [015](schema/015-holiday-checklists.sql) | Dedicated morning/evening holiday lists, separate template uniqueness, holiday weekday restrictions and shorter first interval |
+| [016](schema/016-template-order.sql) | Template display sequence and saved task order |
+
+The migrations use normal MySQL DDL and data updates. In DBeaver, select the correct database and execute the SQL script with Alt+X. Migration 016 backfills the template sequence and the order of previously generated morning/evening tasks.
+
+Apply [deploy/mysql-runtime-role.sql](deploy/mysql-runtime-role.sql) for the intended table-scoped runtime privileges. Assign the role to the application account and remove broader or overlapping grants that permit unauthorized schema or audit modifications. Reconnect the services after changing grants.
+
+To bootstrap the first administrator, insert an active approved email through the provisioning account, then send its set-password invitation using the backend SMTP configuration. Use your own administrator email instead of the example.
+
+```sql
+INSERT INTO allowed_emails (email, role, is_active)
+VALUES ('admin@example.com', 'admin', 1);
+```
 
 ```powershell
 npm run invite:user -- admin@example.com
 ```
 
-The command only sends to actively approved addresses that need to set a password.
+The command sends a link only to an active approved address that still needs to set a password.
 
-For an existing installation, apply the pending migrations in order with a schema administrator or migration account before starting the updated backend and workers. Migration `002` adds shared rate limits and needs SELECT, INSERT, UPDATE, and DELETE on `auth_rate_limit`. Migration `003` adds `audit_events` and needs SELECT and INSERT on that table. New connections set their SQL session time zone to UTC. The UI displays Dhaka time.
+## Database readiness and deployment
 
-Migration `004` adds the structured report snapshot and delivery format to `shift_report_deliveries`. The existing table-level permissions, recipients, SMTP credentials, and schedule are used as before. If the runtime role uses column-level grants, include the two new columns in its report-table grants.
+```powershell
+npm run verify:readiness
+npm run verify:db-security
+```
 
-Migration [`005-task-follow-up.sql`](schema/005-task-follow-up.sql) adds task owner, due time, blocker details, and the Blocked status to the task and status history tables. Apply it before restarting the backend and handover worker.
+- `verify:readiness` checks MySQL connectivity, required schema columns, relevant enum values, occurrence and holiday uniqueness indexes, and read access using the runtime account. The command reads metadata and zero application rows. Missing or inaccessible schema elements are reported in its output.
+- `verify:db-security` checks the session-revocation column and audit permissions through read-only statements and query plans.
+- `GET /health` returns process liveness. `GET /ready` returns HTTP 200 when the required database schema is accessible, or HTTP 503 otherwise. API and job entry points check readiness. The HTTP probes share an in-flight check and cache successful results for 10 seconds and failed results for one second.
+- A readiness failure keeps APIs unavailable for affected requests until connectivity and the required schema recover. Detailed diagnostics remain in backend logs. Keep [lib/database-readiness.ts](lib/database-readiness.ts) aligned with each new migration.
 
-Migration [`006-task-timing.sql`](schema/006-task-timing.sql) adds the start timestamp and In progress status. Existing completion timestamps and task history are preserved.
+Deploy with `npm ci --omit=dev` and `npm start`. Use `NODE_ENV=production` in production. Express must be reachable from the private Next.js service and authorized internal services; use TLS when traffic crosses an untrusted network.
 
-Migration [`007-checklist-schedules.sql`](schema/007-checklist-schedules.sql) adds template schedules and the holiday calendar. Grant the runtime account SELECT, INSERT, UPDATE, and DELETE on `checklist_holidays` if it uses table-level grants. Migration [`008-report-exceptions.sql`](schema/008-report-exceptions.sql) adds report context to handovers. Apply both before starting updated API and worker processes.
-
-Migration [`009-session-revocation.sql`](schema/009-session-revocation.sql) records the cutoff for renewed workspace access. Apply it before restarting Express. Existing approvals keep their current session cutoff until an administrator changes access.
-
-Migration [`010-shift-task-removal.sql`](schema/010-shift-task-removal.sql) adds a removal timestamp to shift tasks. Apply it before starting the updated backend and report or handover workers.
-
-Migration [`011-report-recovery.sql`](schema/011-report-recovery.sql) stores the next report shift and manual delivery verification time. Apply it before restarting the backend or report worker.
-
-Migration [`012-handover-report-progress.sql`](schema/012-handover-report-progress.sql) adds notes and start time to the handover snapshot. Apply it before restarting the backend and the report and handover workers.
-
-Migration [`013-handover-acknowledgment.sql`](schema/013-handover-acknowledgment.sql) adds the acknowledgment timestamp and officer identity to each transfer. Apply it before restarting the backend. The authorized `POST /api/workspace/handovers/acknowledge` request records receipt once per transfer, optionally assigns the task to the signed-in officer, and writes an audit event in the same transaction.
-
-Migration [`014-timed-checklists.sql`](schema/014-timed-checklists.sql) adds per-template deadlines and recurring intervals, plus a unique check occurrence within each origin shift. It presets the matching XMM, SWIFT HK LASER, data center, SMS, and branch reminder templates. Configure timing in Task Templates. Recurring checks open at the start of each 15, 30, 60, or 120-minute interval and are due at its end (or shift end). Future checks cannot be started prematurely. Unfinished recurring checks appear as missed in ended-shift reports, and late completions appear in report exceptions. Regular tasks continue to hand over. Schedule changes take effect when a checklist is next generated for a new shift. Keep the handover job scheduled to generate each current shift, including shifts when nobody signs in.
-
-Migration [`015-holiday-checklists.sql`](schema/015-holiday-checklists.sql) seeds the dedicated morning and evening holiday lists from the supplied workbook. Fridays and Saturdays are automatic holidays based on the Dhaka shift start date, and other holidays can be added through Task Templates. Existing regular morning and evening templates skip holidays. Holiday-only templates can use weekday and week-of-month restrictions and can have a shorter first recurring window. The separate template uniqueness constraint allows matching task names in both the regular and holiday lists. Existing night templates and previously generated tasks are preserved.
-
-## Task ownership and blockers
-
-- Operators and admins can assign tasks to verified users with active workspace access. An owner identifies responsibility and the existing workspace permissions govern who can edit the task.
-- Due times use the Dhaka clock on input and display and are stored in UTC. A due task is flagged overdue until completed. Blocking requires a reason or an incident ticket. Unblocking returns a started task to In progress and an unstarted task to Pending.
-- Status updates and follow-up edits include the task revision last seen by the operator. A stale status update returns HTTP 409 and the workspace refreshes so the operator can review the latest details before retrying. Blocked tasks move into the next shift with their owner, due time, and blocker intact. Status changes enter Task History. Follow-up changes enter the Audit Log with actor and change metadata.
-- Removing a task excludes it from the current checklist, newly prepared reports for that shift, and future handovers. It preserves the task's history, prior report snapshots, and recurring template. Regenerating the current checklist keeps the task removed.
-- Start task records the first start time and moves the task to In progress. Mark complete records completion after work has started. A task keeps its first start through blockers, handovers, and reopening. Reopening clears the active completion time and leaves previous completions in Task History. The UI and report files display Dhaka time.
-
-## Report files
-
-- Signed-in operators and admins can preview and download PDF and Excel files from Reports. The PDF opens in the browser's PDF viewer. The Excel preview shows the worksheet data in the app, and the download is an actual `.xlsx` file.
-- Manual sends attach the selected format and record the authenticated sender. Automatic emails attach a PDF. A shift can still be emailed only once after it ends. Existing queued snapshots keep their original recipients and data.
-- Structured reports begin with an Exceptions section listing overdue unfinished tasks, unresolved blockers, and tasks handed over at least twice by the selected shift. An ended shift uses its Dhaka end time as the overdue cutoff. New handovers preserve the owner, due time, and blocker state at transfer. Older saved reports and transfers can only show exception information supported by the data that was recorded.
-- Handed-over rows use the notes and start time captured when the task transferred. For legacy transfers, the notes are blank and the first start time is shown only if it was within or before the reported shift's cutoff. Existing saved snapshots keep their original contents.
-- Existing plain-text snapshots can be exported in either format with their saved text intact. New snapshots store structured task data for the worksheet. Files are generated from the saved snapshot after queueing or sending, with a 10 MB limit per file.
-- The file endpoint accepts `date`, `shift`, `format` (`pdf` or `xlsx`), and optional `view=inline` for PDF. The frontend includes the snapshot `revision` when opening files or sending to prevent a changed draft from being sent without review. PDFs embed the full static Noto Sans Bengali font from release 3.011 for Bangla and Latin text. [Font release](https://github.com/notofonts/bengali/releases/tag/NotoSansBengali-v3.011) · [Font license](assets/fonts/OFL-NotoSansBengali.txt)
-
-## Audit log
-
-- Events include a UTC timestamp, actor, action, target, outcome, and request ID. Coverage includes successful sign-ins and known-account sign-in failures, session termination recorded by Better Auth, password changes, access approvals and invitations, restricted-route denials for signed-in operators, task changes and handovers, template changes, report queueing and delivery, email settings, and audit reads. Sign-in failures rejected before the application hooks and silent session expiry are outside that coverage.
-- The admin endpoint returns up to 50 entries in descending event ID order. It accepts `category`, `outcome`, exact actor email in `actor`, `requestId`, and Dhaka calendar dates as `from` and `to` in YYYY-MM-DD format. Both dates are inclusive. Pass the returned `nextBefore` as `before` with the same filters to retrieve the next page.
-- Workspace mutations and report state changes write their events in the same database transaction. Better Auth hooks and completed invitation sends use best-effort audit writes and report failures to the server log. SMTP acceptance records the sending server's response. Delivery events marked uncertain require review.
-- Run [the runtime role SQL](deploy/mysql-runtime-role.sql) as a MySQL administrator. Assign the role to the application account and remove any overlapping direct or inherited grants that permit UPDATE, DELETE, or schema changes on `audit_events`. Use a separate database account for retention. After reconnecting the services, run `npm run verify:db-security` using the runtime connection settings. It checks migration 009 and the audit permissions with read-only statements and query plans.
-- Audit details contain selected IDs, status values, and counts. Keep raw request payloads, passwords, tokens, task notes, email content, and report recipient lists out of events. Actor and approval email addresses are personal data. Protect the database and its backups, limit access, and set a retention schedule based on your organization's requirements.
-- The application appends events and exposes no edit or delete route. For database-level enforcement, use a migration account for schema changes and restrict the runtime role to SELECT and INSERT on `audit_events`. Configure table-specific grants without broader grants that allow changes to audit records. Manage retention with a separate privileged account. Collection starts after rollout and no scheduled purge is configured.
-
-## Auth and network configuration
-
-- Use SMTP credentials on Express for set-password invitations, password recovery, and report email. An approval in **Users** sends a password link. An administrator can resend it for active accounts that have yet to set a password. The first administrator can use the bootstrap command above. Accounts left unverified by the old sign-up flow can request a new password link from the sign-in page once their email has an active approval. Setting the password from the link confirms ownership and revokes earlier sessions. Review accounts manually verified before this release and ask mailbox owners to reset uncertain credentials.
-- Public recovery and admin invitations each have their own 15-minute cooldown per approved address and allowance of 100 sends per 24-hour window. Public recovery sends email in the background. Recovery links expire after one hour, and invitation links expire after 24 hours. Sign-in retains the per-IP limit and allows up to 10 attempts per approved address and trusted source IP per 15 minutes. These limits use the existing `auth_rate_limit` table.
-- Changing workspace approval removes the account's stored sessions and password links. Renewed access requires a new sign-in or invitation. A successful set-password or reset-password request revokes the account's sessions and remaining password links in the credential transaction.
-- For a public frontend, set `NODE_ENV=production` on the backend and use a shared random `AUTH_PROXY_SECRET` of at least 32 bytes on both servers. Next.js forwards the address supplied by the trusted ingress. Express accepts the forwarded address only with the shared secret. Follow the frontend README to configure the ingress header.
-- Keep Express reachable only from Next.js and authorized internal services. For containers, binding to `0.0.0.0` is for private networking. Avoid publishing the Express port to the internet. Use TLS when traffic crosses an untrusted network.
-- For loopback development with a local `BETTER_AUTH_URL`, the two services can run without the proxy secret. Local browser auth attempts share one rate-limit bucket. Rate limits remain enabled in development.
+For production authentication, configure the same random `AUTH_PROXY_SECRET` of at least 32 bytes on both servers. The frontend validates a separate edge secret and client IP header at the trusted ingress before forwarding the address to Express. Express accepts the proxy-provided IP only with a valid shared secret. For loopback development, a loopback frontend URL and backend listener can operate without the proxy secrets. Rate limits remain enabled. See the [frontend deployment instructions](https://github.com/shajib97/eod-task-management#deployment) for the ingress configuration.
 
 ## Scheduled jobs
 
-Run these from the backend project with the same database configuration as the API. Carry over your existing scheduler's timing and arguments.
+Run these commands with the same database and SMTP configuration as the API, from the backend project.
+
+| Command | Behavior |
+| --- | --- |
+| `npm run jobs:handovers` | Catch up unfinished ordinary tasks from ended shifts and generate the current shift checklist, including recurring checks. |
+| `npm run jobs:reports` | Prepare and persist eligible ended-shift reports while automatic reports are enabled. |
+| `npm run jobs:reports -- --send` | Prepare reports and attempt queued delivery using each shift's saved snapshot and recipients. |
+| `npm run test:email` | Send the existing dummy report to `REPORT_TEST_TO`. |
+
+Schedule the handover worker at shift boundaries so current checklists are generated even when nobody is signed in. Schedule the report worker for closed shifts and allow periodic retries of pending work.
+
+The report preparation worker processes up to 12 closed shifts per run. It saves each queue record and the next-shift cursor together, allowing recovery after missed runs. The initial uninitialized cursor begins with the latest closed shift. Enabling automatic reports again starts the cursor with the shift currently in progress. The delivery worker processes up to 10 Pending or interrupted Sending records per run. A manual report send can still deliver a queued report when automatic reporting is off.
+
+Administrative reconciliation of uncertain delivery requires confirming the outcome for the original recipients. A retry uses the saved report data, recipient list, and attachment format.
+
+## Project structure
+
+| Path | Responsibility |
+| --- | --- |
+| `server.ts` | Express startup, liveness/readiness, auth proxy ingress, global middleware |
+| `workspace.ts` | Workspace route registration and authorization wrappers |
+| `lib/auth.ts`, `lib/permissions.ts` | Better Auth configuration, quota and access enforcement |
+| `lib/db.ts`, `lib/database-readiness.ts` | MySQL pool and deployment readiness |
+| `services/` | Validated workspace mutations and read operations |
+| `lib/task-templates.ts`, `lib/task-handovers.ts` | Checklist generation and handover snapshots |
+| `lib/shift-report-data.ts`, `lib/report-snapshot.ts`, `lib/report-file.ts` | Historical report data, immutable snapshots and document rendering |
+| `lib/queue-shift-report.ts`, `lib/deliver-shift-reports.ts` | Scheduled queue and delivery recovery |
+| `lib/audit.ts` | Audit event collection and actor attribution |
+| `schema/` | Ordered database migrations |
+| `scripts/` | Worker entry points, bootstrap, deployment verification and test-email command |
+| `deploy/` | MySQL runtime role setup |
+| `tests/` | Integration tests |
+
+## Testing
 
 ```powershell
-npm run jobs:handovers
-npm run jobs:reports
-npm run jobs:reports -- --send
+npm run typecheck
+npm run verify:readiness
+npm run verify:db-security
 ```
 
-The handover job transfers pending work from ended shifts. The report job prepares up to 12 closed shifts per run while Automatic reports is enabled. It saves each report and the position for the next run together, so a stopped worker can resume in shift order. On upgrade, it starts with the most recently closed shift. Re-enabling automatic reports starts with the shift in progress. Keep the handover job scheduled at shift boundaries. Manual sends and the delivery worker take a lock for the individual shift. The `--send` flag also attempts queued deliveries.
+For integration tests, provision an empty disposable MySQL database with a name starting with `eod_` and containing `test`. Set `TEST_DATABASE_URL` to its connection URL and run the test command.
 
-Admins can review an uncertain delivery on the Reports page. Verify the outcome for every original recipient before recording delivery or authorizing a retry. An authorized retry uses the saved report and recipients. The worker also preserves the attachment format of the previous attempt. Operators can still send a pending report manually while automatic reports are off.
+```powershell
+npm test
+```
 
-Each report accepts up to 500 tasks and 512 KiB of input. PDF and Excel files are limited to 10 MiB, with at most two concurrent renders per backend process. If the previous shift exceeds the input budget, the report worker can still deliver other queued reports.
-
-`npm run test:email` sends the existing dummy report to `REPORT_TEST_TO`.
-
-Both automatic and manual checklist generation use the shift start date in Dhaka. Templates can repeat daily, on selected weekdays, on the last calendar day of the month, or on saved holiday dates. Daily, weekday, and month-end rules can skip configured holidays. Admins manage the holiday calendar in Task Templates. Schedule changes apply when generating checklists and preserve existing tasks.
-
-## Tests
-
-Run `npm run typecheck`. For the integration suite, create an empty disposable MySQL database whose name starts with `eod_` and contains `test`, then set `TEST_DATABASE_URL` to its connection URL and run `npm test`. The suite creates its fixtures and schema there, leaves them available for inspection, and uses a stub mail transport.
+The suite applies the database schema and migrations, creates its fixtures, exercises the actual Express routes, and uses a stub mail transport. It verifies invitation-only authentication, quota enforcement, session expiry and revocation, permissions, checklist schedules, recurring check timing, historical report snapshots, report file generation, delivery recovery, handover acknowledgments, bulk import and stale reorder protection, database readiness and audit logging. Use a disposable schema because the suite writes and retains test data.

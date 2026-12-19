@@ -1,10 +1,11 @@
-import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { appendAuditEvent, auditUser } from "../lib/audit";
 import type { OperatorAccess } from "../lib/permissions";
 import { RequestError } from "../lib/request-error";
 import { inTransaction } from "../lib/transaction";
 import type { TaskTemplate } from "../lib/task-templates";
 import { shiftDurationMinutes, shiftStartMinutes, type ShiftKey } from "../lib/current-shift";
+import { db } from "../lib/db";
 
 type Fields = { get(key: string): unknown };
 
@@ -24,6 +25,13 @@ function readTemplateName(value: unknown) {
 
 function isDuplicate(error: unknown) {
     return error instanceof Error && "code" in error && error.code === "ER_DUP_ENTRY";
+}
+
+function readShift(value: unknown): ShiftKey["name"] {
+    if (value !== "morning" && value !== "evening" && value !== "night") {
+        throw new RequestError(400, "Select a valid shift.");
+    }
+    return value;
 }
 
 function readSchedule(fields: Fields) {
@@ -76,26 +84,59 @@ function readTiming(fields: Fields, shift: ShiftKey["name"]) {
     return { deadlineTime, recurrenceMinutes: recurrenceMinutes === null ? null : Number(recurrenceMinutes), firstDueOffsetMinutes };
 }
 
+type OrderedTemplate = RowDataPacket & { id: number; displayOrder: number; holidayOnly: number };
+
+async function withTemplateOrder<T>(shift: ShiftKey["name"], work: (connection: PoolConnection, templates: OrderedTemplate[]) => Promise<T>) {
+    const connection = await db.getConnection();
+    const lockName = `eod_task_management.templates.${shift}`;
+    let acquired = false;
+    try {
+        const [[lock]] = await connection.execute<(RowDataPacket & { acquired: number | null })[]>(
+            "SELECT GET_LOCK(?, 5) AS acquired", [lockName],
+        );
+        acquired = lock.acquired === 1;
+        if (!acquired) throw new RequestError(409, "Another administrator is editing this checklist. Try again.");
+        return await inTransaction(async current => {
+            const [templates] = await current.execute<OrderedTemplate[]>(
+                `SELECT id, display_order AS displayOrder, holiday_only AS holidayOnly
+                 FROM task_templates WHERE shift_name = ? ORDER BY display_order, id FOR UPDATE`,
+                [shift],
+            );
+            return work(current, templates);
+        }, connection);
+    } finally {
+        try {
+            if (acquired) await connection.execute("SELECT RELEASE_LOCK(?)", [lockName]);
+        } finally {
+            connection.release();
+        }
+    }
+}
+
+async function insertTemplate(
+    connection: PoolConnection, name: string, shift: ShiftKey["name"],
+    schedule: ReturnType<typeof readSchedule>, timing: ReturnType<typeof readTiming>, displayOrder: number,
+) {
+    const [result] = await connection.execute<ResultSetHeader>(
+        `INSERT INTO task_templates (name, shift_name, schedule_mode, weekdays_mask, skip_holidays, holiday_week_of_month,
+                                     deadline_time, recurrence_minutes, first_due_offset_minutes, display_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [name, shift, schedule.mode, schedule.weekdaysMask, schedule.skipHolidays, schedule.holidayWeekOfMonth,
+            timing.deadlineTime, timing.recurrenceMinutes, timing.firstDueOffsetMinutes, displayOrder],
+    );
+    return result.insertId;
+}
+
 export async function addTaskTemplate(formData: Fields, access: OperatorAccess) {
     const name = readTemplateName(formData.get("name"));
-    const shift = formData.get("shift");
-    if (shift !== "morning" && shift !== "evening" && shift !== "night") {
-        throw new RequestError(400, "Select a valid shift.");
-    }
+    const shift = readShift(formData.get("shift"));
     const schedule = readSchedule(formData);
     const timing = readTiming(formData, shift);
 
-    await inTransaction(async connection => {
+    await withTemplateOrder(shift, async (connection, templates) => {
         let id: number;
         try {
-            const [result] = await connection.execute<ResultSetHeader>(
-                `INSERT INTO task_templates (name, shift_name, schedule_mode, weekdays_mask, skip_holidays, holiday_week_of_month,
-                                             deadline_time, recurrence_minutes, first_due_offset_minutes)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [name, shift, schedule.mode, schedule.weekdaysMask, schedule.skipHolidays, schedule.holidayWeekOfMonth,
-                    timing.deadlineTime, timing.recurrenceMinutes, timing.firstDueOffsetMinutes],
-            );
-            id = result.insertId;
+            id = await insertTemplate(connection, name, shift, schedule, timing, (templates.at(-1)?.displayOrder ?? 0) + 1);
         } catch (error) {
             if (isDuplicate(error)) return;
             throw error;
@@ -104,6 +145,106 @@ export async function addTaskTemplate(formData: Fields, access: OperatorAccess) 
             action: "templates.created", actor: auditUser(access),
             target: { type: "template", id }, details: { shift, ...schedule, ...timing },
         });
+    });
+}
+
+function readImport(fields: Fields) {
+    const shift = readShift(fields.get("shift"));
+    const text = fields.get("names");
+    if (typeof text !== "string") throw new RequestError(400, "Paste one task name per line.");
+    const names = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!names.length || names.length > 200) throw new RequestError(400, "Paste between 1 and 200 task names.");
+    const invalid = names.findIndex(name => name.length > 120 || /[\u0000-\u001f]/.test(name));
+    if (invalid !== -1) throw new RequestError(400, `Task ${invalid + 1} must be one line of at most 120 characters.`);
+    const schedule = readSchedule(fields);
+    const timing = readTiming(fields, shift);
+    return { shift, names, schedule, timing };
+}
+
+type ImportItem = RowDataPacket & { name: string; status: "new" | "existing" | "duplicate" };
+
+async function importPreview(connection: Pick<PoolConnection, "execute">, input: ReturnType<typeof readImport>) {
+    const [items] = await connection.execute<ImportItem[]>(
+        `WITH pasted AS (
+             SELECT ordinal, CONVERT(name USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS name,
+                    ROW_NUMBER() OVER (PARTITION BY CONVERT(name USING utf8mb4) COLLATE utf8mb4_0900_ai_ci ORDER BY ordinal) AS duplicate_rank
+             FROM JSON_TABLE(?, '$[*]' COLUMNS (ordinal FOR ORDINALITY, name VARCHAR(120) PATH '$')) AS pasted_rows
+         )
+         SELECT pasted.name, CASE WHEN pasted.duplicate_rank > 1 THEN 'duplicate'
+                WHEN existing.id IS NOT NULL THEN 'existing' ELSE 'new' END AS status
+         FROM pasted
+         LEFT JOIN task_templates AS existing ON existing.name = pasted.name AND existing.shift_name = ? AND existing.holiday_only = ?
+         ORDER BY pasted.ordinal`,
+        [JSON.stringify(input.names), input.shift, input.schedule.mode === "holidays"],
+    );
+    return items;
+}
+
+export async function previewTemplateImport(formData: Fields) {
+    return importPreview(db, readImport(formData));
+}
+
+export async function importTaskTemplates(formData: Fields, access: OperatorAccess) {
+    const input = readImport(formData);
+    return withTemplateOrder(input.shift, async (connection, templates) => {
+        const items = await importPreview(connection, input);
+        const newItems = items.filter(item => item.status === "new");
+        const ids: number[] = [];
+        let position = templates.at(-1)?.displayOrder ?? 0;
+        for (const item of newItems) {
+            ids.push(await insertTemplate(connection, item.name, input.shift, input.schedule, input.timing, ++position));
+        }
+        if (ids.length) {
+            await appendAuditEvent(connection, {
+                action: "templates.bulk_imported", actor: auditUser(access),
+                target: { type: "shift", id: input.shift },
+                details: { ...input.schedule, ...input.timing, shift: input.shift, imported: ids.length,
+                    skipped: items.length - ids.length, templateIds: ids.join(",") },
+            });
+        }
+        return { imported: ids.length, skipped: items.length - ids.length };
+    });
+}
+
+function readOrder(value: unknown): number[] {
+    if (typeof value !== "string") throw new RequestError(400, "Invalid template order.");
+    let ids: unknown;
+    try { ids = JSON.parse(value); } catch { throw new RequestError(400, "Invalid template order."); }
+    if (!Array.isArray(ids) || ids.length > 2000 || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
+        || new Set(ids).size !== ids.length) throw new RequestError(400, "Invalid template order.");
+    return ids;
+}
+
+export async function reorderTaskTemplates(formData: Fields, access: OperatorAccess) {
+    const shift = readShift(formData.get("shift"));
+    const checklist = formData.get("checklist");
+    if (checklist !== "regular" && checklist !== "holiday") throw new RequestError(400, "Choose a checklist.");
+    const original = readOrder(formData.get("originalOrder"));
+    const ordered = readOrder(formData.get("orderedIds"));
+    const originalIds = new Set(original);
+    if (ordered.length !== original.length || ordered.some(id => !originalIds.has(id))) {
+        throw new RequestError(400, "Reordering requires the same template IDs.");
+    }
+    return withTemplateOrder(shift, async (connection, templates) => {
+        const matches = (template: OrderedTemplate) => Boolean(template.holidayOnly) === (checklist === "holiday");
+        const current = templates.filter(matches).map(template => template.id);
+        if (current.length !== original.length || current.some((id, index) => id !== original[index])) {
+            throw new RequestError(409, "This checklist changed. Refresh it before saving your order.", "TEMPLATE_ORDER_CHANGED");
+        }
+        if (current.every((id, index) => ordered[index] === id)) return { success: true, message: "Order already saved." };
+        let groupIndex = 0;
+        const next = templates.map(template => matches(template) ? ordered[groupIndex++] : template.id);
+        const positions = next.map((id, index) => [id, index + 1]);
+        await connection.execute(
+            `UPDATE task_templates SET display_order = CASE id ${positions.map(() => "WHEN ? THEN ?").join(" ")} END
+             WHERE id IN (${next.map(() => "?").join(",")})`,
+            [...positions.flat(), ...next],
+        );
+        await appendAuditEvent(connection, {
+            action: "templates.reordered", actor: auditUser(access), target: { type: "shift", id: shift },
+            details: { shift, checklist, templateCount: ordered.length, originalOrder: original.join(","), orderedIds: ordered.join(",") },
+        });
+        return { success: true, message: "Checklist order saved for future shifts." };
     });
 }
 

@@ -123,6 +123,20 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     const [holidaySchema, holidaySeed] = holidayMigration.split("-- Seed holiday checklists");
     assert.ok(holidaySeed);
     await setup.query(holidaySchema);
+    // Existing morning templates and generated task rows retain their relative order.
+    const [legacyFirst] = await setup.execute<mysql.ResultSetHeader>("INSERT INTO task_templates (name, shift_name) VALUES ('Z legacy ordering', 'morning')");
+    const [legacySecond] = await setup.execute<mysql.ResultSetHeader>("INSERT INTO task_templates (name, shift_name) VALUES ('A legacy ordering', 'morning')");
+    await setup.execute(
+        "INSERT INTO shift_tasks (name, template_id, shift_date, shift_name, origin_shift_date, origin_shift_name) VALUES (?, ?, '2020-01-01', 'morning', '2020-01-01', 'morning')",
+        ["A legacy ordering", legacySecond.insertId],
+    );
+    await setup.query(await readFile(new URL("../schema/016-template-order.sql", import.meta.url), "utf8"));
+    const [legacyPositions] = await setup.execute<mysql.RowDataPacket[]>("SELECT id, display_order FROM task_templates ORDER BY display_order");
+    assert.deepEqual(legacyPositions.map(row => [row.id, row.display_order]), [[legacyFirst.insertId, 1], [legacySecond.insertId, 2]]);
+    const [[legacyOrderedTask]] = await setup.execute<mysql.RowDataPacket[]>("SELECT template_order FROM shift_tasks WHERE template_id = ?", [legacySecond.insertId]);
+    assert.equal(legacyOrderedTask.template_order, 2);
+    await setup.execute("DELETE FROM shift_tasks WHERE template_id = ?", [legacySecond.insertId]);
+    await setup.execute("DELETE FROM task_templates WHERE id IN (?, ?)", [legacyFirst.insertId, legacySecond.insertId]);
     // Allow the short failed-readiness cache to expire.
     await delay(1_100);
     const ready = await request("/ready");
@@ -1093,12 +1107,56 @@ test("invitation-only access, account throttling, workspace writes, report deliv
     assert.equal(laterReceipt.acknowledgedAtDhaka, null);
     assert.equal((await (await api("/handovers/acknowledge", renewedCookie, receiptFields(receipt))).json()).success, false);
 
+    const importFields = { shift: "evening", names: `${eveningNames[0]}\nBulk Z fixture\nbulk z fixture\nBulk A fixture` };
+    assert.equal((await api("/templates/import/preview", renewedCookie, importFields)).status, 403);
+    const importPreview = await (await api("/templates/import/preview", admin, importFields)).json();
+    assert.deepEqual(importPreview.map((entry: { status: string }) => entry.status), ["existing", "new", "duplicate", "new"]);
+    const accentPreview = await (await api("/templates/import/preview", admin, { ...importFields, names: "Bulk Café fixture\nBulk cafe fixture" })).json();
+    assert.deepEqual(accentPreview.map((entry: { status: string }) => entry.status), ["new", "duplicate"]);
+    const imported = await api("/templates/import", admin, importFields);
+    assert.deepEqual(await imported.json(), { imported: 2, skipped: 2 });
+    assert.deepEqual(await (await api("/templates/import", admin, importFields)).json(), { imported: 0, skipped: 4 });
+    const simultaneous = await Promise.all([admin, admin].map(async cookie =>
+        (await api("/templates/import", cookie, { shift: "evening", names: "Concurrent import fixture" })).json()));
+    assert.equal(simultaneous.reduce((sum, item) => sum + item.imported, 0), 1);
+    assert.equal((await api("/templates/import", renewedCookie, importFields)).status, 403);
+    assert.equal((await api("/templates/import", admin, { ...importFields, names: "x".repeat(121) })).status, 400);
+    assert.deepEqual(await (await api("/templates/import", admin, { shift: "evening", scheduleMode: "holidays", names: "Bulk Z fixture" })).json(), { imported: 1, skipped: 0 });
+    const { items: importEvents }: AuditPage = await (await api("/audit-events?requestId=" + imported.headers.get("x-request-id"), admin)).json();
+    assert.ok(importEvents.some(event => event.action === "templates.bulk_imported" && event.actorEmail === adminEmail));
+
+    const regularTemplates = (await (await api("/templates", admin)).json())
+        .filter((entry: { shift_name: string; scheduleMode: string }) => entry.shift_name === "evening" && entry.scheduleMode !== "holidays");
+    const initialOrder = regularTemplates.map((entry: { id: number }) => entry.id);
+    const zId = regularTemplates.find((entry: { name: string }) => entry.name === "Bulk Z fixture").id;
+    const aId = regularTemplates.find((entry: { name: string }) => entry.name === "Bulk A fixture").id;
+    const nextOrder = initialOrder.map((id: number) => id === zId ? aId : id === aId ? zId : id);
+    const orderFields = { shift: "evening", checklist: "regular", originalOrder: JSON.stringify(initialOrder), orderedIds: JSON.stringify(nextOrder) };
+    const orderConnection = await db.getConnection();
+    try {
+        await generateTasksForShift(orderConnection, { date: "2033-03-07", name: "evening" });
+        assert.equal((await api("/templates/reorder", renewedCookie, orderFields)).status, 403);
+        const reordered = await api("/templates/reorder", admin, orderFields);
+        assert.equal((await reordered.json()).success, true);
+        assert.equal((await api("/templates/reorder", admin, orderFields)).status, 409);
+        const { items: reorderEvents }: AuditPage = await (await api("/audit-events?requestId=" + reordered.headers.get("x-request-id"), admin)).json();
+        assert.ok(reorderEvents.some(event => event.action === "templates.reordered" && event.actorEmail === adminEmail));
+        await generateTasksForShift(orderConnection, { date: "2033-03-08", name: "evening" });
+        const bulkOrder = async (date: string) => (await (await api(`/tasks?date=${date}&shift=evening`, renewedCookie)).json())
+            .filter((entry: { name: string }) => ["Bulk A fixture", "Bulk Z fixture"].includes(entry.name))
+            .map((entry: { name: string }) => entry.name);
+        assert.deepEqual(await bulkOrder("2033-03-07"), ["Bulk Z fixture", "Bulk A fixture"]);
+        assert.deepEqual(await bulkOrder("2033-03-08"), ["Bulk A fixture", "Bulk Z fixture"]);
+    } finally {
+        orderConnection.release();
+    }
+
     // Seed the workbook lists after testing the general schedule APIs.
     assert.equal((await api("/templates", admin, { name: "Check EOD Date carefully", shift: "morning" })).status, 204);
     await setup.query(holidaySeed);
     const [seeded] = await setup.execute<mysql.RowDataPacket[]>(
         `SELECT name, shift_name FROM task_templates WHERE schedule_mode = 'holidays'
-         AND name <> 'Holiday-only checklist fixture' ORDER BY id`,
+         AND name NOT IN ('Holiday-only checklist fixture', 'Bulk Z fixture') ORDER BY id`,
     );
     assert.equal(seeded.filter(entry => entry.shift_name === "morning").length, 19);
     assert.equal(seeded.filter(entry => entry.shift_name === "evening").length, 11);
